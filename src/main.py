@@ -6,6 +6,7 @@ import errno
 import fcntl
 import hashlib
 import os
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -15,17 +16,17 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QThread, Signal, Qt, QUrl
 from PySide6.QtGui import QColor, QIcon
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QLineEdit, QPushButton,
     QFileDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QProgressBar,
     QTextEdit, QMessageBox, QGroupBox, QCheckBox,
     QTableWidget, QTableWidgetItem, QHeaderView, QDialog,
-    QDialogButtonBox, QComboBox,
+    QDialogButtonBox, QComboBox, QListWidget, QListWidgetItem, QAbstractItemView,
 )
 
-APP_VERSION = "0.7.9"
+APP_VERSION = "0.8.0"
 CHUNK_SIZE = 4 *  1024 * 1024
 DATA_DIR = Path.home() / ".local" / "share" / "ultracopy"
 DB_PATH = DATA_DIR / "history.sqlite3"
@@ -81,6 +82,30 @@ def syncfs_available() -> bool:
 
 
 RESULT_SUCCESS = "成功"
+RESULT_SKIPPED_EXISTING = "スキップ（同名あり）"
+RESULT_MOVED = "移動"
+RESULT_MOVED_PARTIAL = "移動（一部を元に残した）"
+
+# 同名の項目があるときの扱い
+CONFLICT_STOP = "stop"      # コピーせずにエラーとして止める（既定）
+CONFLICT_RENAME = "rename"  # 「名前 (2)」のように番号を付けてコピーする
+CONFLICT_SKIP = "skip"      # その項目はコピーしない
+
+
+def numbered_name(name: str, number: int) -> str:
+    """「写真.jpg」→「写真 (2).jpg」、「フォルダー」→「フォルダー (2)」。
+
+    先頭の「.」（隠しファイル）は拡張子として扱わない。
+    """
+    prefix, rest = (".", name[1:]) if name.startswith(".") else ("", name)
+    stem, dot, extension = rest.rpartition(".")
+    if not dot or not stem or not extension:
+        return f"{name} ({number})"
+    return f"{prefix}{stem} ({number}).{extension}"
+
+
+class SkipItem(Exception):
+    """同名の項目があるため、この項目をコピーしない。"""
 RESULT_SUCCESS_WITH_SKIPS = "成功（スキップあり）"
 # 完了メッセージに並べる件数の上限（履歴には SKIP_HISTORY_LIMIT 件まで記録）
 SKIP_MESSAGE_LIMIT = 10
@@ -925,11 +950,26 @@ class CopyWorker(QThread):
     completed = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, source: Path, destination_parent: Path, verify: bool):
+    def __init__(self, source: Path, destination_parent: Path, verify: bool,
+                 conflict: str = CONFLICT_STOP, move: bool = False):
         super().__init__()
         self.source = source
         self.destination_parent = destination_parent
         self.verify = verify
+        # 同名の項目があるときの扱い（CONFLICT_STOP / RENAME / SKIP）
+        self.conflict = conflict
+        # 移動モード: コピー・検証・書き込み確定が成功した項目だけ、元を削除する
+        self.move = move
+        # 結果（待ち行列の集計用）: "success" / "skipped" / "canceled" / "error"
+        self.outcome = None
+        self.result_message = ""
+        self.target = None
+        # 移動モード用: コピー元の (dev, ino) → 検証が終わった時点の状態
+        self._move_records = {}
+        self._source_root_id = None
+        self.move_deleted = 0
+        self.move_kept: list[str] = []
+        self.move_kept_dirs = 0
         self._cancel = False
         self._paused = False
         self.total_bytes = 0
@@ -1171,6 +1211,7 @@ class CopyWorker(QThread):
 
         if src.is_symlink():
             os.symlink(os.readlink(src), dst)
+            self._record_for_move(src)
             self.log.emit(f"シンボリックリンクを複製（リンク先は追跡しません）: {src}")
             return
 
@@ -1236,6 +1277,7 @@ class CopyWorker(QThread):
                 self._check_source_identity(src)
                 try:
                     os.link(first_destination, dst)
+                    self._record_for_move(src)
                     self.done_bytes += source_stat.st_size
                     self._emit_progress(src)
                     self.log.emit(
@@ -1307,6 +1349,8 @@ class CopyWorker(QThread):
             )
 
         self._check_source_identity(src)
+        # 移動モード用に、検証が終わった時点の状態を控える。
+        self._record_for_move(src)
 
         # 最初のコピーが正常に完了した後で対応関係を記録する。
         if source_stat.st_nlink > 1:
@@ -1331,12 +1375,14 @@ class CopyWorker(QThread):
         src_stat = os.stat(src, follow_symlinks=False)
         if stat.S_ISLNK(src_stat.st_mode):
             os.symlink(os.readlink(src), dst)
+            self._record_for_move(src)
             return
         if stat.S_ISREG(src_stat.st_mode):
             self._copy_file(src, dst)
             return
         if not stat.S_ISDIR(src_stat.st_mode):
             raise IOError(f"未対応の種類のファイルです: {src}")
+        self._source_root_id = (src_stat.st_dev, src_stat.st_ino)
 
         # 表示用のパス。フォルダーに入るたびに名前を足し、出るたびに戻す
         # （毎回組み立て直すと、深い階層で時間が階層数の2乗に比例して増えるため）。
@@ -1425,6 +1471,154 @@ class CopyWorker(QThread):
             if dst_fd is not None:
                 os.close(dst_fd)
             self._tree_names = None
+
+    # ---- 同名の項目があるとき ------------------------------------------
+
+    def _free_target_name(self, exists) -> Path:
+        """「名前 (2)」「名前 (3)」… のうち、まだ使われていない名前を返す。"""
+        for number in range(2, 10000):
+            name = numbered_name(self.source.name, number)
+            if not exists(name):
+                return self.destination_parent / name
+        raise FileExistsError(f"空いている名前が見つかりません: {self.source.name}")
+
+    @staticmethod
+    def _exists_at(dir_fd: int, name: str) -> bool:
+        try:
+            os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            return True
+        except FileNotFoundError:
+            return False
+
+    # ---- 移動モード ---------------------------------------------------
+
+    def _record_for_move(self, src) -> None:
+        """検証が終わった時点のコピー元の状態を控える（移動モードのみ）。
+
+        内容を書き換えると更新日時（mtime）と状態変更日時（ctime）が変わる。
+        ctime は利用者が自由に設定できないため、削除の直前に比べることで、
+        検証の後に変更されたファイルを確実に見分けられる。
+        """
+        if not self.move:
+            return
+        st = os.stat(src, follow_symlinks=False)
+        self._move_records[(st.st_dev, st.st_ino)] = (
+            stat.S_IFMT(st.st_mode), st.st_size, st.st_mtime_ns,
+            st.st_ctime_ns, st.st_nlink,
+        )
+
+    def _delete_moved_source(self, parent_fd: int) -> None:
+        """コピーと検証が終わり、その後変化していない項目だけをコピー元から削除する。
+
+        - 検証の後に内容・日時が変わったファイル、後から追加されたファイル、
+          コピーしなかった特殊ファイルは削除せずに残す
+        - フォルダーは、中身がすべて削除できて空になったときだけ削除する
+        - シンボリックリンクは辿らない（リンク自体だけを削除する）
+        """
+        unlinked = {}  # (dev, ino) → この処理で削除した名前の数（ハードリンク用）
+
+        def unchanged(st) -> bool:
+            key = (st.st_dev, st.st_ino)
+            record = self._move_records.get(key)
+            if record is None:
+                return False
+            kind, size, mtime, ctime, nlink = record
+            if (stat.S_IFMT(st.st_mode), st.st_size, st.st_mtime_ns) != (kind, size, mtime):
+                return False
+            ours = unlinked.get(key, 0)
+            if ours == 0:
+                return st.st_ctime_ns == ctime and st.st_nlink == nlink
+            # 同じ実体の別の名前を削除すると ctime が変わるため、リンク数で確かめる。
+            return st.st_nlink == nlink - ours
+
+        def remove(dir_fd: int, name: str, display: str) -> None:
+            self._checkpoint()
+            try:
+                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            if not unchanged(st):
+                kind = stat.S_IFMT(st.st_mode)
+                if (st.st_dev, st.st_ino) in self._move_records or kind in (stat.S_IFREG, stat.S_IFLNK):
+                    self.move_kept.append(display)
+                # それ以外（FIFO など）は、コピーしなかった特殊ファイルとして別に報告済み
+                return
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except OSError as exc:
+                # 権限がないなど。コピーは完了しているので、元に残して報告する。
+                self.move_kept.append(f"{display}（削除できません: {exc.strerror}）")
+                return
+            key = (st.st_dev, st.st_ino)
+            unlinked[key] = unlinked.get(key, 0) + 1
+            self.move_deleted += 1
+
+        name = self.source.name
+        try:
+            root = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return  # 既に他の処理で削除されている（削除するものがない）
+        if not stat.S_ISDIR(root.st_mode):
+            remove(parent_fd, name, str(self.source))
+            return
+        if (root.st_dev, root.st_ino) != self._source_root_id:
+            self.move_kept.append(f"{self.source}（コピーの後にフォルダーが置き換えられたため）")
+            return
+
+        def visit(fd):
+            base = os.readlink(f"/proc/self/fd/{fd}")
+            directories = []
+            with os.scandir(fd) as it:
+                entries = list(it)
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    directories.append(entry.name)
+                else:
+                    remove(fd, entry.name, f"{base}/{entry.name}")
+            return directories
+
+        def leave(fd, pfd, dname):
+            try:
+                os.rmdir(dname, dir_fd=pfd)
+            except OSError:
+                self.move_kept_dirs += 1  # 中身が残っているフォルダー
+
+        walk_directories(parent_fd, name, visit, leave, ignore_errors=True)
+
+    def _finish_move(self, target: Path, summary: str) -> None:
+        """移動モードの完了メッセージと履歴。"""
+        kept = len(self.move_kept)
+        lines = [
+            f"移動しました。\n{target}\n\n{summary}",
+            f"コピー元から削除: {self.move_deleted:,} 件",
+        ]
+        details = [f"移動完了（コピー元から {self.move_deleted:,} 件を削除）"]
+        if self.skipped_items:
+            lines.append(
+                f"\n■ コピーできない種類のため元に残した特殊ファイル（{len(self.skipped_items):,} 件）\n"
+                f"{format_skipped(self.skipped_items, SKIP_MESSAGE_LIMIT)}"
+            )
+            details.append(
+                f"コピーしなかった特殊ファイル:\n"
+                f"{format_skipped(self.skipped_items, SKIP_HISTORY_LIMIT)}"
+            )
+        if kept:
+            shown = "\n".join(f"・{p}" for p in self.move_kept[:SKIP_MESSAGE_LIMIT])
+            more = f"\n・ほか {kept - SKIP_MESSAGE_LIMIT:,} 件" if kept > SKIP_MESSAGE_LIMIT else ""
+            lines.append(
+                f"\n■ コピーの後に変更されたなどの理由で、元に残した項目（{kept:,} 件）\n"
+                f"{shown}{more}\n（コピー先には、変更前の内容がコピーされています）"
+            )
+            details.append(
+                "元に残した項目:\n" + "\n".join(f"・{p}" for p in self.move_kept[:SKIP_HISTORY_LIMIT])
+            )
+        if self.move_kept_dirs:
+            lines.append(f"中身が残っているため、元に残したフォルダー: {self.move_kept_dirs:,} 個")
+        partial = bool(kept or self.skipped_items or self.move_kept_dirs)
+        self._write_history(
+            RESULT_MOVED_PARTIAL if partial else RESULT_MOVED, target, "\n".join(details)
+        )
+        self.completed.emit("\n".join(lines))
 
     def _open_source_dir(self, src: AnchoredPath, expected_stat) -> int:
         """コピー元フォルダーを O_NOFOLLOW で開き、確認した実体と同じか確かめる。"""
@@ -1653,8 +1847,18 @@ class CopyWorker(QThread):
                 raise FileNotFoundError(f"コピー元が見つかりません: {self.source}")
             if not self.destination_parent.is_dir():
                 raise NotADirectoryError(f"コピー先フォルダーがありません: {self.destination_parent}")
+            if self.move and not self.verify:
+                raise ValueError("移動モードでは SHA-256 検証が必要です")
             if target.exists() or target.is_symlink():
-                raise FileExistsError(f"コピー先に同名の項目があります。上書きしません: {target}")
+                if self.conflict == CONFLICT_RENAME:
+                    target = self._free_target_name(lambda n: os.path.lexists(
+                        self.destination_parent / n))
+                    self.log.emit(f"同名の項目があるため、名前を変えてコピーします: {target.name}")
+                elif self.conflict == CONFLICT_SKIP:
+                    raise SkipItem(target)
+                else:
+                    raise FileExistsError(f"コピー先に同名の項目があります。上書きしません: {target}")
+            self.target = target
 
             _, self.total_bytes, required_space = scan_source_detail(self.source)
             # 何時間もコピーした後で容量不足になるのを避けるため、先に確認する。
@@ -1756,13 +1960,27 @@ class CopyWorker(QThread):
                     "コピー先ディレクトリが公開直前に置き換えられました"
                 )
 
-            published_identity = publish_without_overwrite(
-                staged_target,
-                target,
-                staging_dir_fd,
-                staging_fd,
-                self.log.emit,  # 代わりの公開方法を使ったときの記録用
-            )
+            while True:
+                try:
+                    published_identity = publish_without_overwrite(
+                        staged_target,
+                        target,
+                        staging_dir_fd,
+                        staging_fd,
+                        self.log.emit,  # 代わりの公開方法を使ったときの記録用
+                    )
+                    break
+                except FileExistsError:
+                    # コピー中に、同じ名前の項目が他の処理で作られた。
+                    # 公開は上書きしない方法で行うので、別の名前で試し直しても安全。
+                    if self.conflict == CONFLICT_RENAME:
+                        target = self._free_target_name(lambda n: self._exists_at(staging_fd, n))
+                        self.target = target
+                        self.log.emit(f"公開の直前に同名の項目ができたため、名前を変えます: {target.name}")
+                        continue
+                    if self.conflict == CONFLICT_SKIP:
+                        raise SkipItem(target)
+                    raise
 
             # 公開直後に、コピー先パスと保持FDの親ディレクトリが
             # 同一のディレクトリ実体を指していることを確認する。
@@ -1828,6 +2046,12 @@ class CopyWorker(QThread):
             else:
                 self._verification_result = VERIFIED_FROM_STORAGE
 
+            if self.move:
+                # コピー・検証・書き込み確定がすべて終わってから、元を削除する。
+                self.current_stage = "コピー元の削除（移動）"
+                self.current_item = str(self.source)
+                self._delete_moved_source(source_parent_fd)
+
             elapsed = max(time.monotonic() - self.started_at, 0.001)
             self.progress.emit(self.done_bytes, self.total_bytes,
                                self.done_bytes / elapsed, "完了")
@@ -1841,7 +2065,10 @@ class CopyWorker(QThread):
                 f"{self._verification_note()}\n"
                 f"ディスクへの書き込み: {durability}"
             )
-            if self.skipped_items:
+            self.outcome = "success"
+            if self.move:
+                self._finish_move(target, summary)
+            elif self.skipped_items:
                 count = len(self.skipped_items)
                 self.log.emit(f"注意: コピーしなかった特殊ファイルが {count:,} 件あります。")
                 self._write_history(
@@ -1863,7 +2090,15 @@ class CopyWorker(QThread):
                 self.completed.emit(
                     f"コピーが完了しました。\n{target}\n\n{summary}"
                 )
+        except SkipItem:
+            self.outcome = "skipped"
+            message = f"同名の項目があるため、コピーしませんでした（スキップ）。\n{target}"
+            self.log.emit(message.replace("\n", " "))
+            self._write_history(RESULT_SKIPPED_EXISTING, target, message)
+            self.result_message = message
+            self.completed.emit(message)
         except InterruptedError as exc:
+            self.outcome = "canceled"
             detail = (f"{exc}\n処理段階: {self.current_stage}"
                       f"\n対象: {self.current_item}")
             self.log.emit(detail)
@@ -1872,6 +2107,7 @@ class CopyWorker(QThread):
                 detail + "\n\n一時コピー領域の清掃を行います。"
             )
         except Exception as exc:
+            self.outcome = "error"
             detail = (f"{type(exc).__name__}: {exc}"
                       f"\n処理段階: {self.current_stage}"
                       f"\n対象: {self.current_item}")
@@ -1896,7 +2132,7 @@ class CopyWorker(QThread):
                     except FileNotFoundError:
                         self.log.emit(
                             f"一時コピー領域は既に存在しないため清掃不要: "
-                            f"{staging_parent}"
+                            f"{self.destination_parent / staging_parent.name}"
                         )
                     else:
                         try:
@@ -1904,12 +2140,12 @@ class CopyWorker(QThread):
                             # （Python 3.10 でも動作する）
                             remove_tree_at(staging_fd, staging_parent.name)
                             self.log.emit(
-                                f"一時コピー領域の清掃に成功: {staging_parent}"
+                                f"一時コピー領域の清掃に成功: {self.destination_parent / staging_parent.name}"
                             )
                         except OSError as cleanup_exc:
                             self.log.emit(
                                 f"警告：一時コピー領域の清掃に失敗: "
-                                f"{staging_parent} ({cleanup_exc})"
+                                f"{self.destination_parent / staging_parent.name} ({cleanup_exc})"
                             )
             finally:
                 try:
@@ -1976,7 +2212,8 @@ class HistoryDialog(QDialog):
 
         self.result_filter = QComboBox()
         self.result_filter.addItems([
-            "すべて", RESULT_SUCCESS, RESULT_SUCCESS_WITH_SKIPS, "エラー", "中止"
+            "すべて", RESULT_SUCCESS, RESULT_SUCCESS_WITH_SKIPS, RESULT_MOVED,
+            RESULT_MOVED_PARTIAL, RESULT_SKIPPED_EXISTING, "エラー", "中止"
         ])
         self.result_filter.currentTextChanged.connect(
             self.apply_filters
@@ -2216,42 +2453,177 @@ class HistoryDialog(QDialog):
         )
 
 
+NAUTILUS_SCRIPTS_DIR = Path.home() / ".local" / "share" / "nautilus" / "scripts"
+NAUTILUS_SCRIPT_NAME = "UltraCopy でコピー"
+NAUTILUS_SCRIPT_MARKER = "# UltraCopy right-click script"
+INSTALLED_DIR = Path("/usr/share/ultracopy")
+
+
+def launch_command() -> str:
+    """右クリックのスクリプトから UltraCopy を起動するコマンド。"""
+    here = Path(__file__).resolve()
+    if here.parent == INSTALLED_DIR:
+        return "ultracopy"  # DEB でインストールした場合
+    # ソースから起動している場合は、今使っている Python と main.py をそのまま使う
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(here))}"
+
+
+def right_click_script_path() -> Path:
+    return NAUTILUS_SCRIPTS_DIR / NAUTILUS_SCRIPT_NAME
+
+
+def right_click_registered() -> bool:
+    path = right_click_script_path()
+    try:
+        return NAUTILUS_SCRIPT_MARKER in path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
+def register_right_click() -> Path:
+    """ファイルアプリ（Nautilus）の右クリック →「スクリプト」に登録する。"""
+    NAUTILUS_SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    path = right_click_script_path()
+    if path.exists() and not right_click_registered():
+        raise FileExistsError(f"同じ名前の別のスクリプトがあります: {path}")
+    path.write_text(
+        "#!/bin/sh\n"
+        f"{NAUTILUS_SCRIPT_MARKER}\n"
+        "# ファイルアプリで選んだ項目を UltraCopy のコピー元に入れて起動する。\n"
+        "# UltraCopy の「右クリックメニューから外す」で削除できる。\n"
+        f"exec {launch_command()} \"$@\"\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def unregister_right_click() -> None:
+    if right_click_registered():
+        right_click_script_path().unlink()
+
+
+def paths_from_command_line(arguments: list[str]) -> list[Path]:
+    """起動時に渡されたコピー元（右クリックのスクリプトなどから）。
+
+    ファイルアプリのスクリプトでは、選んだ項目の完全なパスが環境変数
+    NAUTILUS_SCRIPT_SELECTED_FILE_PATHS に1行ずつ入っているので、それを優先する。
+    """
+    selected = os.environ.get("NAUTILUS_SCRIPT_SELECTED_FILE_PATHS", "")
+    candidates = [line for line in selected.split("\n") if line] or arguments
+    paths = []
+    for text in candidates:
+        if text.startswith("file://"):
+            text = QUrl(text).toLocalFile()
+        path = Path(text).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        if path.exists() or path.is_symlink():
+            paths.append(path)
+    return paths
+
+
+class DropLineEdit(QLineEdit):
+    """フォルダーをドラッグ＆ドロップすると、そのパスが入る入力欄（コピー先用）。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setAcceptDrops(True)
+
+    def _folder(self, event):
+        urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
+        if len(urls) == 1 and urls[0].isLocalFile():
+            path = Path(urls[0].toLocalFile())
+            if path.is_dir():
+                return path
+        return None
+
+    def dragEnterEvent(self, event):
+        if self._folder(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        folder = self._folder(event)
+        if folder:
+            self.setText(str(folder))
+            event.acceptProposedAction()
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"UltraCopy for Ubuntu {APP_VERSION}")
-        self.resize(940, 690)
+        self.resize(960, 760)
+        self.setAcceptDrops(True)
         self.worker = None
         self._closing = False
+        # 待ち行列
+        self._queue: list[Path] = []
+        self._queue_total = 0
+        self._queue_index = 0
+        self._cancel_queue = False
+        self._results = []  # (コピー元, 結果, メッセージ, 公開先)
+        self._last_message = ""
+        self._run_settings = {}
 
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
         title = QLabel("UltraCopy for Ubuntu")
         title.setStyleSheet("font-size: 23px; font-weight: bold;")
-        subtitle = QLabel(f"Ver.{APP_VERSION} — 高速コピーエンジン・性能最適化")
+        subtitle = QLabel(f"Ver.{APP_VERSION} — 検証付きの安全なコピー・移動")
         root.addWidget(title)
         root.addWidget(subtitle)
 
         paths = QGroupBox("コピー設定")
         grid = QGridLayout(paths)
-        self.source_edit = QLineEdit()
-        self.source_edit.setPlaceholderText("コピーするファイルまたはフォルダー")
-        self.dest_edit = QLineEdit()
-        self.dest_edit.setPlaceholderText("コピー先の親フォルダー")
-        source_btn = QPushButton("コピー元を選択…")
+
+        self.source_list = QListWidget()
+        self.source_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.source_list.setMinimumHeight(96)
+        self.source_list.setToolTip("ファイルやフォルダーを、ここにドラッグ＆ドロップして追加できます")
+        source_hint = QLabel("ファイルやフォルダーを、このウィンドウにドラッグ＆ドロップしても追加できます。")
+        source_hint.setStyleSheet("color: #666;")
+        source_buttons = QVBoxLayout()
+        add_files_btn = QPushButton("ファイルを追加…")
+        add_folder_btn = QPushButton("フォルダーを追加…")
+        self.remove_btn = QPushButton("選んだ項目を外す")
+        self.clear_btn = QPushButton("すべて外す")
+        add_files_btn.clicked.connect(self.add_files)
+        add_folder_btn.clicked.connect(self.add_folder)
+        self.remove_btn.clicked.connect(self.remove_selected_sources)
+        self.clear_btn.clicked.connect(self.clear_sources)
+        for button in (add_files_btn, add_folder_btn, self.remove_btn, self.clear_btn):
+            source_buttons.addWidget(button)
+        source_buttons.addStretch()
+        self._source_buttons = (add_files_btn, add_folder_btn, self.remove_btn, self.clear_btn)
+
+        self.dest_edit = DropLineEdit()
+        self.dest_edit.setPlaceholderText("コピー先の親フォルダー（フォルダーをドラッグ＆ドロップしても指定できます）")
         dest_btn = QPushButton("コピー先を選択…")
-        source_btn.clicked.connect(self.choose_source)
         dest_btn.clicked.connect(self.choose_dest)
-        grid.addWidget(QLabel("コピー元"), 0, 0)
-        grid.addWidget(self.source_edit, 0, 1)
-        grid.addWidget(source_btn, 0, 2)
-        grid.addWidget(QLabel("コピー先"), 1, 0)
-        grid.addWidget(self.dest_edit, 1, 1)
-        grid.addWidget(dest_btn, 1, 2)
+        self._dest_btn = dest_btn
+
+        grid.addWidget(QLabel("コピー元"), 0, 0, Qt.AlignmentFlag.AlignTop)
+        grid.addWidget(self.source_list, 0, 1)
+        grid.addLayout(source_buttons, 0, 2)
+        grid.addWidget(source_hint, 1, 1, 1, 2)
+        grid.addWidget(QLabel("コピー先"), 2, 0)
+        grid.addWidget(self.dest_edit, 2, 1)
+        grid.addWidget(dest_btn, 2, 2)
         self.verify_check = QCheckBox("コピー後にSHA-256でデータを検証する（推奨）")
         self.verify_check.setChecked(True)
-        grid.addWidget(self.verify_check, 2, 1, 1, 2)
+        grid.addWidget(self.verify_check, 3, 1, 1, 2)
+        self.move_check = QCheckBox(
+            "移動する（コピーと検証が成功した項目だけ、コピー元から削除する）"
+        )
+        self.move_check.toggled.connect(self.move_toggled)
+        grid.addWidget(self.move_check, 4, 1, 1, 2)
         root.addWidget(paths)
 
         actions = QHBoxLayout()
@@ -2275,7 +2647,12 @@ class MainWindow(QMainWindow):
         self.history_btn = QPushButton("コピー履歴を表示")
         self.history_btn.setMinimumHeight(34)
         self.history_btn.clicked.connect(self.show_history)
+        self.right_click_btn = QPushButton()
+        self.right_click_btn.setMinimumHeight(34)
+        self.right_click_btn.clicked.connect(self.toggle_right_click)
+        self.update_right_click_button()
         history_row.addWidget(self.history_btn)
+        history_row.addWidget(self.right_click_btn)
         history_row.addStretch()
         root.addLayout(history_row)
 
@@ -2299,80 +2676,130 @@ class MainWindow(QMainWindow):
         self.log_view.setReadOnly(True)
         root.addWidget(self.log_view, 1)
         note = QLabel(
-            "安全機能: 同名項目は上書きしません。通常ファイルは一時ファイルへコピーしてから公開します。"
-            "中止・エラー時は一時コピー領域を自動清掃します。バックアップ用途では十分に検証してから使用してください。"
+            "安全機能: 同名の項目は上書きしません。コピー先の一時領域にコピーして SHA-256 で検証し、"
+            "ディスクへの書き込みを確定してから公開します。中止・エラー時は一時領域を自動で片付けます。"
+            "移動では、検証の後に変更されていない項目だけをコピー元から削除します。"
         )
         note.setWordWrap(True)
         note.setStyleSheet("color: #8a5a00;")
         root.addWidget(note)
 
-    def show_history(self):
-        dialog = HistoryDialog(self)
-        dialog.exec()
+    # ---- コピー元の一覧 ----------------------------------------------
 
-    def choose_source(self):
-        path, _ = QFileDialog.getOpenFileName(self, "コピー元ファイルを選択")
-        if not path:
-            path = QFileDialog.getExistingDirectory(self, "コピー元フォルダーを選択")
+    def source_paths(self) -> list[Path]:
+        return [Path(self.source_list.item(i).data(Qt.ItemDataRole.UserRole))
+                for i in range(self.source_list.count())]
+
+    def add_sources(self, paths) -> int:
+        """コピー元を一覧に加える（同じものは重複させない）。加えた数を返す。"""
+        existing = {str(p) for p in self.source_paths()}
+        added = 0
+        for path in paths:
+            path = Path(os.path.abspath(Path(path).expanduser()))
+            if str(path) in existing:
+                continue
+            label = f"📁 {path}" if path.is_dir() and not path.is_symlink() else f"📄 {path}"
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, str(path))
+            self.source_list.addItem(item)
+            existing.add(str(path))
+            added += 1
+        return added
+
+    def add_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "コピー元のファイルを選択（複数選べます）")
+        self.add_sources(paths)
+
+    def add_folder(self):
+        path = QFileDialog.getExistingDirectory(self, "コピー元のフォルダーを選択")
         if path:
-            self.source_edit.setText(path)
+            self.add_sources([path])
+
+    def remove_selected_sources(self):
+        for item in self.source_list.selectedItems():
+            self.source_list.takeItem(self.source_list.row(item))
+
+    def clear_sources(self):
+        self.source_list.clear()
+
+    @staticmethod
+    def _dropped_paths(event) -> list[Path]:
+        if not event.mimeData().hasUrls():
+            return []
+        return [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
+
+    def dragEnterEvent(self, event):
+        if self._dropped_paths(event) and self.start_btn.isEnabled():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        paths = self._dropped_paths(event)
+        if paths and self.start_btn.isEnabled():
+            added = self.add_sources(paths)
+            self.append_log(f"ドラッグ＆ドロップでコピー元を {added} 件追加しました。")
+            event.acceptProposedAction()
 
     def choose_dest(self):
         path = QFileDialog.getExistingDirectory(self, "コピー先フォルダーを選択")
         if path:
             self.dest_edit.setText(path)
 
+    def move_toggled(self, checked):
+        # 移動では、検証に合格したことを確かめてから元を削除するため、検証は必須。
+        if checked:
+            self.verify_check.setChecked(True)
+        self.verify_check.setEnabled(not checked)
+        self.start_btn.setText("移動開始" if checked else "コピー開始")
+
+    # ---- 右クリックメニュー ------------------------------------------
+
+    def update_right_click_button(self):
+        self.right_click_btn.setText(
+            "右クリックメニューから外す" if right_click_registered()
+            else "ファイルアプリの右クリックに登録"
+        )
+
+    def toggle_right_click(self):
+        try:
+            if right_click_registered():
+                unregister_right_click()
+                QMessageBox.information(
+                    self, "右クリックメニュー",
+                    "ファイルアプリの右クリックメニューから外しました。")
+            else:
+                register_right_click()
+                QMessageBox.information(
+                    self, "右クリックメニュー",
+                    "登録しました。\n\nファイルアプリでファイルやフォルダーを選んで右クリックし、"
+                    "「スクリプト」→「UltraCopy でコピー」を選ぶと、"
+                    "それをコピー元に入れた状態で UltraCopy が開きます。\n\n"
+                    "メニューに出ないときは、ファイルアプリを一度閉じて開き直してください。")
+        except OSError as exc:
+            QMessageBox.warning(self, "右クリックメニュー", f"設定できませんでした: {exc}")
+        self.update_right_click_button()
+
+    # ---- 表示 ----------------------------------------------------------
+
+    def show_history(self):
+        dialog = HistoryDialog(self)
+        dialog.exec()
+
     def append_log(self, message):
         self.log_view.append(message)
-
-    def start_copy(self):
-        src_text, dst_text = self.source_edit.text().strip(), self.dest_edit.text().strip()
-        if not src_text or not dst_text:
-            QMessageBox.warning(self, "入力不足", "コピー元とコピー先を指定してください。")
-            return
-        source, destination = Path(src_text).expanduser(), Path(dst_text).expanduser()
-        if not source.exists() and not source.is_symlink():
-            QMessageBox.warning(self, "コピー元エラー", "コピー元が存在しません。")
-            return
-        if not destination.is_dir():
-            QMessageBox.warning(self, "コピー先エラー", "コピー先には既存のフォルダーを指定してください。")
-            return
-        try:
-            if source.resolve() == destination.resolve():
-                QMessageBox.warning(self, "コピー先エラー", "コピー元とコピー先が同じです。")
-                return
-            if source.is_dir() and destination.resolve().is_relative_to(source.resolve()):
-                QMessageBox.warning(self, "コピー先エラー", "コピー元フォルダーの内部にはコピーできません。")
-                return
-        except OSError as exc:
-            QMessageBox.warning(self, "パス確認エラー", str(exc))
-            return
-        target = destination / source.name
-        if target.exists() or target.is_symlink():
-            QMessageBox.warning(self, "上書き防止", "コピー先に同名の項目があります。上書きしないため、別のコピー先を選んでください。")
-            return
-
-        self.offer_stale_staging_cleanup(destination)
-
-        verify_enabled = self.verify_check.isChecked()
-        self.append_log(
-            f"SHA-256設定確認: チェックボックス={'ON' if verify_enabled else 'OFF'}"
-        )
-        self.worker = CopyWorker(source, destination, verify_enabled)
-        self.worker.finished.connect(self.worker_finished)
-        self.worker.progress.connect(self.update_progress)
-        self.worker.log.connect(self.append_log)
-        self.worker.completed.connect(self.copy_completed)
-        self.worker.failed.connect(self.copy_failed)
-        self.set_running(True)
-        self.progress.setValue(0)
-        self.status_label.setText("コピー準備中…")
-        self.worker.start()
+        # 常に最新の行が見えるようにする
+        bar = self.log_view.verticalScrollBar()
+        bar.setValue(bar.maximum())
 
     def update_progress(self, done, total, speed, current):
         percent = done * 100 / total if total > 0 else 100.0
         self.progress.setValue(min(1000, int(percent * 10)))
-        self.status_label.setText(f"{percent:.1f}%  |  {current}")
+        prefix = f"[{self._queue_index}/{self._queue_total}] " if self._queue_total > 1 else ""
+        self.status_label.setText(f"{prefix}{percent:.1f}%  |  {current}")
         self.speed_label.setText(f"速度: {self.format_size(speed)}/秒")
         self.bytes_label.setText(f"転送量: {self.format_size(done)} / {self.format_size(total)}")
         remaining = max(total - done, 0)
@@ -2394,6 +2821,246 @@ class MainWindow(QMainWindow):
         m, s = divmod(rem, 60)
         return f"{h:02d}:{m:02d}:{s:02d}"
 
+    # ---- 開始前の確認 --------------------------------------------------
+
+    def _check_sources(self, sources, destination):
+        """コピーできない項目の説明の一覧を返す。"""
+        problems = []
+        for source in sources:
+            if not source.exists() and not source.is_symlink():
+                problems.append(f"・見つかりません: {source}")
+                continue
+            try:
+                if source.resolve() == destination.resolve():
+                    problems.append(f"・コピー先と同じです: {source}")
+                elif source.is_dir() and destination.resolve().is_relative_to(source.resolve()):
+                    problems.append(f"・コピー先がこのフォルダーの中にあります: {source}")
+            except OSError as exc:
+                problems.append(f"・確認できません: {source}（{exc}）")
+        return problems
+
+    def _ask_conflict_mode(self, conflicts):
+        """同名の項目があるときの扱いを尋ねる。中止なら None。"""
+        shown = "\n".join(f"・{name}" for name in conflicts[:SKIP_MESSAGE_LIMIT])
+        if len(conflicts) > SKIP_MESSAGE_LIMIT:
+            shown += f"\n・ほか {len(conflicts) - SKIP_MESSAGE_LIMIT} 件"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("同名の項目があります")
+        box.setText(
+            f"コピー先に同じ名前の項目が {len(conflicts)} 件あります。\n\n{shown}\n\n"
+            "UltraCopy は上書きしません。どうしますか？"
+        )
+        rename = box.addButton("名前を変えてコピー（例: 写真 (2).jpg）", QMessageBox.ButtonRole.AcceptRole)
+        skip = box.addButton("その項目はスキップ", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("中止", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(rename)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is rename:
+            return CONFLICT_RENAME
+        if clicked is skip:
+            return CONFLICT_SKIP
+        return None
+
+    def start_copy(self):
+        sources = self.source_paths()
+        dst_text = self.dest_edit.text().strip()
+        if not sources or not dst_text:
+            QMessageBox.warning(self, "入力不足", "コピー元とコピー先を指定してください。")
+            return
+        destination = Path(dst_text).expanduser()
+        if not destination.is_dir():
+            QMessageBox.warning(self, "コピー先エラー", "コピー先には既存のフォルダーを指定してください。")
+            return
+        problems = self._check_sources(sources, destination)
+        if problems:
+            QMessageBox.warning(self, "コピー元エラー",
+                                "次の項目はコピーできません。一覧から外してください。\n\n"
+                                + "\n".join(problems))
+            return
+
+        # 同名の項目（コピー先に既にあるもの、一覧の中で名前が重なるもの）
+        conflicts, seen = [], set()
+        for source in sources:
+            if os.path.lexists(destination / source.name) or source.name in seen:
+                conflicts.append(source.name)
+            seen.add(source.name)
+        conflict_mode = CONFLICT_STOP
+        if conflicts:
+            conflict_mode = self._ask_conflict_mode(conflicts)
+            if conflict_mode is None:
+                return
+
+        move = self.move_check.isChecked()
+        if move:
+            answer = QMessageBox.question(
+                self, "移動の確認",
+                f"{len(sources)} 件を移動します。\n\n"
+                "コピーと SHA-256 検証、ディスクへの書き込み確定がすべて成功した項目だけを、"
+                "コピー元から削除します。検証の後に変更された項目は削除せずに残します。\n\n"
+                "移動を始めますか？",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+        self.offer_stale_staging_cleanup(destination)
+
+        verify_enabled = self.verify_check.isChecked()
+        self.append_log(
+            f"──── {time.strftime('%Y-%m-%d %H:%M:%S')}  "
+            f"{'移動' if move else 'コピー'}開始（{len(sources)} 件） ────"
+        )
+        self.append_log(
+            f"SHA-256設定確認: チェックボックス={'ON' if verify_enabled else 'OFF'}"
+        )
+        self._run_settings = {
+            "destination": destination, "verify": verify_enabled,
+            "conflict": conflict_mode, "move": move,
+        }
+        self._queue = list(sources)
+        self._queue_total = len(sources)
+        self._queue_index = 0
+        self._cancel_queue = False
+        self._results = []
+        self.set_running(True)
+        self.progress.setValue(0)
+        self._start_next()
+
+    # ---- 待ち行列 ------------------------------------------------------
+
+    def _start_next(self):
+        if self._cancel_queue or not self._queue:
+            self._finish_queue()
+            return
+        source = self._queue.pop(0)
+        self._queue_index += 1
+        settings = self._run_settings
+        if self._queue_total > 1:
+            self.append_log(f"── [{self._queue_index}/{self._queue_total}] {source}")
+        self._last_message = ""
+        self.worker = CopyWorker(
+            source, settings["destination"], settings["verify"],
+            settings["conflict"], settings["move"],
+        )
+        self.worker.finished.connect(self._on_worker_finished)
+        self.worker.progress.connect(self.update_progress)
+        self.worker.log.connect(self.append_log)
+        self.worker.completed.connect(self._on_item_message)
+        self.worker.failed.connect(self._on_item_message)
+        self.progress.setValue(0)
+        prefix = f"[{self._queue_index}/{self._queue_total}] " if self._queue_total > 1 else ""
+        self.status_label.setText(f"{prefix}コピー準備中…")
+        self.worker.start()
+
+    def _on_item_message(self, message):
+        self._last_message = message
+        self.append_log(message.replace("\n", " | "))
+
+    def _on_worker_finished(self):
+        worker = self.worker
+        # finished はスレッド終了の直前に送られるため、完全終了を待つ。
+        if worker is not None:
+            worker.wait()
+        if self._closing:
+            self.close()
+            return
+        if worker is None:
+            return
+        outcome = worker.outcome or "error"
+        self._results.append((worker, outcome, self._last_message))
+        if outcome == "canceled":
+            self._cancel_queue = True
+        self._start_next()
+
+    def _finish_queue(self):
+        self.set_running(False)
+        not_started = len(self._queue)
+        self._queue = []
+        results = self._results
+        if not results:
+            return
+        # 終わった項目（成功・スキップ）は一覧から外す。エラーや未実施の項目は、
+        # やり直せるように残す。
+        done = {str(w.source) for w, outcome, _ in results if outcome in ("success", "skipped")}
+        for row in reversed(range(self.source_list.count())):
+            if self.source_list.item(row).data(Qt.ItemDataRole.UserRole) in done:
+                self.source_list.takeItem(row)
+
+        if len(results) == 1 and not not_started:
+            self._show_single_result(*results[0])
+            return
+
+        labels = {"success": "✓", "skipped": "－", "canceled": "■", "error": "✗"}
+        counts = {key: sum(1 for _, o, _ in results if o == key) for key in labels}
+        warnings = 0
+        lines = []
+        for worker, outcome, message in results:
+            target = worker.target or (worker.destination_parent / worker.source.name)
+            note = ""
+            if outcome == "success":
+                if worker.skipped_items or worker.move_kept or worker.move_kept_dirs:
+                    note = "（元に残した項目・コピーしなかった項目あり）"
+                    warnings += 1
+                elif target.name != worker.source.name:
+                    note = f"（{target.name} として）"
+            elif outcome == "skipped":
+                note = "（同名の項目があるためスキップ）"
+            elif outcome == "error":
+                note = "（エラー: " + message.splitlines()[0][:80] + "）" if message else "（エラー）"
+            lines.append(f"{labels[outcome]} {worker.source.name}{note}")
+        summary = (
+            f"成功 {counts['success']} 件 / スキップ {counts['skipped']} 件 / "
+            f"エラー {counts['error']} 件"
+            + (f" / 中止 {counts['canceled']} 件" if counts["canceled"] else "")
+            + (f" / 未実施 {not_started} 件" if not_started else "")
+        )
+        shown = "\n".join(lines[:20])
+        if len(lines) > 20:
+            shown += f"\n… ほか {len(lines) - 20} 件"
+        message = f"{summary}\n\n{shown}\n\n各項目の詳しい結果は、処理ログとコピー履歴で確認できます。"
+        self.status_label.setText(f"完了: {summary}")
+        self.progress.setValue(1000 if counts["success"] == len(results) and not not_started else self.progress.value())
+        self.append_log("集計: " + summary)
+        if self._closing:
+            return
+        ok = counts["success"] == len(results) and not not_started and not warnings
+        if ok:
+            QMessageBox.information(self, "すべて完了", message)
+        else:
+            QMessageBox.warning(self, "完了（確認が必要な項目あり）", message)
+
+    def _show_single_result(self, worker, outcome, message):
+        if outcome in ("success", "skipped"):
+            self.progress.setValue(1000)
+            skipped = len(worker.skipped_items)
+            kept = len(worker.move_kept) + worker.move_kept_dirs
+            if outcome == "skipped":
+                self.status_label.setText("スキップ（同名の項目あり）")
+            elif skipped:
+                self.status_label.setText(f"完了（コピーしなかった特殊ファイル {skipped:,} 件）")
+            elif kept:
+                self.status_label.setText("完了（元に残した項目あり）")
+            else:
+                self.status_label.setText("完了")
+            if self._closing:
+                return
+            if outcome == "skipped":
+                QMessageBox.information(self, "スキップ", message)
+            elif skipped:
+                # 見落とさないよう、通常の完了とは別のアイコン（注意）で表示する。
+                QMessageBox.warning(self, "コピー完了（一部スキップ）", message)
+            elif kept:
+                QMessageBox.warning(self, "移動完了（一部を元に残しました）", message)
+            else:
+                QMessageBox.information(self, "移動完了" if worker.move else "コピー完了", message)
+        else:
+            self.status_label.setText("停止／エラー")
+            if not self._closing:
+                QMessageBox.warning(self, "コピー停止", message)
+
+    # ---- 操作 ----------------------------------------------------------
+
     def pause_copy(self):
         if self.worker and self.worker.isRunning():
             self.worker.pause()
@@ -2409,8 +3076,12 @@ class MainWindow(QMainWindow):
 
     def cancel_copy(self):
         if self.worker and self.worker.isRunning():
-            answer = QMessageBox.question(self, "コピー中止", "コピーを中止しますか？\n作成済みのファイルは残る場合があります。")
+            answer = QMessageBox.question(
+                self, "中止",
+                "中止しますか？\n今コピー中の項目は一時領域ごと片付けます。"
+                "残りの項目はコピーしません（完了済みの項目はそのまま残ります）。")
             if answer == QMessageBox.StandardButton.Yes:
+                self._cancel_queue = True
                 self.worker.cancel()
                 self.status_label.setText("中止処理中…")
 
@@ -2419,32 +3090,10 @@ class MainWindow(QMainWindow):
         self.pause_btn.setEnabled(running)
         self.resume_btn.setEnabled(False)
         self.cancel_btn.setEnabled(running)
-
-    def copy_completed(self, message):
-        self.set_running(False)
-        self.progress.setValue(1000)
-        skipped = len(self.worker.skipped_items) if self.worker else 0
-        if skipped:
-            self.status_label.setText(
-                f"完了（コピーしなかった特殊ファイル {skipped:,} 件）"
-            )
-        else:
-            self.status_label.setText("完了")
-        self.append_log(message.replace("\n", " | "))
-        if self._closing:
-            return
-        if skipped:
-            # 見落とさないよう、通常の完了とは別のアイコン（注意）で表示する。
-            QMessageBox.warning(self, "コピー完了（一部スキップ）", message)
-        else:
-            QMessageBox.information(self, "コピー完了", message)
-
-    def copy_failed(self, message):
-        self.set_running(False)
-        self.status_label.setText("停止／エラー")
-        self.append_log(f"エラー: {message}")
-        if not self._closing:
-            QMessageBox.warning(self, "コピー停止", message)
+        for widget in (*self._source_buttons, self._dest_btn, self.dest_edit,
+                       self.move_check, self.source_list):
+            widget.setEnabled(not running)
+        self.verify_check.setEnabled(not running and not self.move_check.isChecked())
 
     def offer_stale_staging_cleanup(self, destination: Path):
         """前回の異常終了で残った一時コピー領域があれば、削除を提案する。"""
@@ -2480,14 +3129,6 @@ class MainWindow(QMainWindow):
                 f"残っていた一時コピー領域を{len(stale)}個削除しました。"
             )
 
-    def worker_finished(self):
-        # コピー中に「閉じる」が選ばれていた場合は、清掃完了後に閉じる。
-        if self._closing:
-            # finished はスレッド終了の直前に送られるため、完全終了を待つ。
-            if self.worker is not None:
-                self.worker.wait()
-            self.close()
-
     def closeEvent(self, event):
         """コピー中にウィンドウを閉じた場合は、中止と清掃を待ってから終了する。"""
         if self.worker is None or not self.worker.isRunning():
@@ -2505,11 +3146,12 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self._closing = True
+            self._cancel_queue = True
             self.worker.cancel()
             self.status_label.setText("中止して終了します…（一時コピー領域を清掃中）")
             self.setEnabled(False)
 
-        # 実際の終了は worker_finished から行う。
+        # 実際の終了は _on_worker_finished から行う。
         event.ignore()
 
 
@@ -2528,6 +3170,8 @@ def main():
     if not icon.isNull():
         app.setWindowIcon(icon)
     window = MainWindow()
+    # 右クリックのスクリプトなどから渡されたコピー元を一覧に入れる
+    window.add_sources(paths_from_command_line(app.arguments()[1:]))
     window.show()
     sys.exit(app.exec())
 

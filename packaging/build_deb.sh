@@ -58,9 +58,9 @@ chmod 644 "$BUILD/usr/share/doc/$PACKAGE/copyright"
 {
     echo "$PACKAGE ($VERSION) unstable; urgency=medium"
     echo
-    echo "  * UltraCopy $VERSION。詳しい変更点は README の変更履歴を参照。"
+    echo "  * UltraCopy $VERSION. See the change log in README.md for details."
     echo
-    echo " -- 飯田顕治 <kenjiiida-commits@users.noreply.github.com>  $(date -R)"
+    echo " -- Kenji Iida <kenjiiida-commits@users.noreply.github.com>  $(date -R)"
 } | gzip -9n > "$BUILD/usr/share/doc/$PACKAGE/changelog.gz"
 chmod 644 "$BUILD/usr/share/doc/$PACKAGE/changelog.gz"
 
@@ -70,7 +70,7 @@ cat > "$BUILD/DEBIAN/control" <<CONTROL
 Package: $PACKAGE
 Version: $VERSION
 Architecture: all
-Maintainer: 飯田顕治 <kenjiiida-commits@users.noreply.github.com>
+Maintainer: Kenji Iida <kenjiiida-commits@users.noreply.github.com>
 Installed-Size: $INSTALLED_SIZE
 Depends: python3 (>= 3.10), python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets
 Section: utils
@@ -82,7 +82,9 @@ Description: Safe GUI file copier with SHA-256 verification
  destination from disk, commits the data with fsync/syncfs and then
  publishes the result without ever overwriting existing items.
  .
- SHA-256 で検証し、既存の項目を上書きしない、安全重視のファイルコピーソフト。
+ It can copy or move many files and folders in one go (drag and drop),
+ rename or skip items whose names already exist, and adds an optional
+ "Copy with UltraCopy" entry to the Files right-click menu.
 CONTROL
 
 # 所有者を root にして作る（作った人のユーザー名が中に残らないように）
