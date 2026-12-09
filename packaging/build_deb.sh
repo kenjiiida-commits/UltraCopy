@@ -85,6 +85,10 @@ Description: Safe GUI file copier with SHA-256 verification
  It can copy or move many files and folders in one go (drag and drop),
  rename or skip items whose names already exist, and adds an optional
  "Copy with UltraCopy" entry to the Files right-click menu.
+ .
+ Files can be filtered by type (photos, videos, music, documents or any
+ extension), so that only matching files are collected from many folders,
+ either into one folder or keeping the original folder structure.
 CONTROL
 
 # 所有者を root にして作る（作った人のユーザー名が中に残らないように）

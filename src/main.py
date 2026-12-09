@@ -24,9 +24,10 @@ from PySide6.QtWidgets import (
     QTextEdit, QMessageBox, QGroupBox, QCheckBox,
     QTableWidget, QTableWidgetItem, QHeaderView, QDialog,
     QDialogButtonBox, QComboBox, QListWidget, QListWidgetItem, QAbstractItemView,
+    QRadioButton,
 )
 
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 CHUNK_SIZE = 4 *  1024 * 1024
 DATA_DIR = Path.home() / ".local" / "share" / "ultracopy"
 DB_PATH = DATA_DIR / "history.sqlite3"
@@ -85,6 +86,7 @@ RESULT_SUCCESS = "成功"
 RESULT_SKIPPED_EXISTING = "スキップ（同名あり）"
 RESULT_MOVED = "移動"
 RESULT_MOVED_PARTIAL = "移動（一部を元に残した）"
+RESULT_NO_MATCH = "該当なし"
 
 # 同名の項目があるときの扱い
 CONFLICT_STOP = "stop"      # コピーせずにエラーとして止める（既定）
@@ -102,6 +104,55 @@ def numbered_name(name: str, number: int) -> str:
     if not dot or not stem or not extension:
         return f"{name} ({number})"
     return f"{prefix}{stem} ({number}).{extension}"
+
+
+# ファイルの種類で絞り込むときの、種類ごとの拡張子
+FILE_TYPE_GROUPS = {
+    "写真": ("jpg", "jpeg", "png", "gif", "heic", "heif", "webp", "bmp",
+             "tif", "tiff", "avif", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf"),
+    "動画": ("mp4", "mov", "mkv", "avi", "webm", "m4v", "mts", "m2ts", "3gp",
+             "wmv", "mpg", "mpeg", "flv"),
+    "音楽": ("mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "opus", "wma",
+             "aiff", "aif", "alac"),
+    "文書": ("pdf", "doc", "docx", "odt", "xls", "xlsx", "ods", "ppt", "pptx",
+             "odp", "txt", "md", "rtf", "csv"),
+}
+
+LAYOUT_KEEP = "keep"  # 元のフォルダー構成を保つ
+LAYOUT_FLAT = "flat"  # 1つのフォルダーにまとめる
+
+
+def parse_extensions(text: str) -> set[str]:
+    """「zip, .ISO  tar.gz」→ {"zip", "iso", "tar.gz"}"""
+    result = set()
+    for part in text.replace("、", ",").replace(";", ",").replace(" ", ",").split(","):
+        part = part.strip().lstrip("*").lstrip(".").lower()
+        if part:
+            result.add(part)
+    return result
+
+
+class FileFilter:
+    """拡張子でファイルを選ぶ（大文字・小文字は区別しない）。"""
+
+    def __init__(self, extensions, label: str = ""):
+        self.extensions = {e.lower().lstrip(".") for e in extensions if e}
+        self.label = label
+
+    def matches(self, name: str) -> bool:
+        lower = name.lower()
+        # 「tar.gz」のように点を含む拡張子にも対応する
+        return any(lower.endswith("." + ext) and len(lower) > len(ext) + 1
+                   for ext in self.extensions)
+
+    def describe(self) -> str:
+        shown = " ".join(f".{e}" for e in sorted(self.extensions)[:12])
+        more = f" ほか{len(self.extensions) - 12}種類" if len(self.extensions) > 12 else ""
+        return f"{self.label}（{shown}{more}）" if self.label else f"{shown}{more}"
+
+
+class NoMatch(Exception):
+    """絞り込みの対象になるファイルが1つもない。"""
 
 
 class SkipItem(Exception):
@@ -440,7 +491,7 @@ def scan_source(source: Path) -> tuple[int, int]:
     return count, total
 
 
-def scan_source_detail(source: Path) -> tuple[int, int, int]:
+def scan_source_detail(source: Path, matches=None) -> tuple[int, int, int]:
     """(ファイル数, 合計サイズ, 必要な容量の下限) を返す。
 
     必要な容量の下限は、実際に使われているブロック（穴の部分は数えない）の合計で、
@@ -467,7 +518,8 @@ def scan_source_detail(source: Path) -> tuple[int, int, int]:
     if stat.S_ISLNK(st.st_mode):
         return 0, 0, 0
     if stat.S_ISREG(st.st_mode):
-        add(st)
+        if matches is None or matches(source.name):
+            add(st)
         return count, total, allocated
     def visit(fd):
         directories = []
@@ -478,7 +530,8 @@ def scan_source_detail(source: Path) -> tuple[int, int, int]:
                 if entry.is_dir(follow_symlinks=False):
                     directories.append(entry.name)
                 elif entry.is_file(follow_symlinks=False):
-                    add(entry.stat(follow_symlinks=False))
+                    if matches is None or matches(entry.name):
+                        add(entry.stat(follow_symlinks=False))
             except OSError:
                 continue
         return directories
@@ -951,7 +1004,9 @@ class CopyWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, source: Path, destination_parent: Path, verify: bool,
-                 conflict: str = CONFLICT_STOP, move: bool = False):
+                 conflict: str = CONFLICT_STOP, move: bool = False,
+                 file_filter: "FileFilter | None" = None,
+                 layout: str = LAYOUT_KEEP, remove_empty_dirs: bool = False):
         super().__init__()
         self.source = source
         self.destination_parent = destination_parent
@@ -970,6 +1025,17 @@ class CopyWorker(QThread):
         self.move_deleted = 0
         self.move_kept: list[str] = []
         self.move_kept_dirs = 0
+        # ファイルの種類で絞り込む（None なら全部）
+        self.file_filter = file_filter
+        # 絞り込むとき、1つのフォルダーにまとめるか（LAYOUT_FLAT）、構成を保つか
+        self.layout = layout
+        # 移動で空になったサブフォルダーを削除するか（絞り込むときだけ）
+        self.remove_empty_dirs = remove_empty_dirs
+        self.copied_files = 0          # コピーした通常ファイルの数
+        self.removed_empty_dirs = 0    # 削除した空のサブフォルダーの数
+        self.no_match = False
+        self._flat_names = []          # まとめるとき: (一時領域での名前, 元の名前)
+        self.flat_renamed = 0          # まとめるとき: 名前を変えて公開した数
         self._cancel = False
         self._paused = False
         self.total_bytes = 0
@@ -1278,6 +1344,7 @@ class CopyWorker(QThread):
                 try:
                     os.link(first_destination, dst)
                     self._record_for_move(src)
+                    self.copied_files += 1
                     self.done_bytes += source_stat.st_size
                     self._emit_progress(src)
                     self.log.emit(
@@ -1351,6 +1418,7 @@ class CopyWorker(QThread):
         self._check_source_identity(src)
         # 移動モード用に、検証が終わった時点の状態を控える。
         self._record_for_move(src)
+        self.copied_files += 1
 
         # 最初のコピーが正常に完了した後で対応関係を記録する。
         if source_stat.st_nlink > 1:
@@ -1410,6 +1478,11 @@ class CopyWorker(QThread):
                     child_src = AnchoredPath.at(f"{src_display}/{name}", src_fd)
                     child_dst = AnchoredPath.at(f"{dst_display}/{name}", dst_fd)
 
+                    if self.file_filter is not None and kind != "dir":
+                        # 絞り込むときは、選んだ種類の通常ファイルだけを対象にする。
+                        # それ以外（対象外のファイル・リンク・特殊ファイル）は黙って除く。
+                        if kind != "file" or not self.file_filter.matches(name):
+                            continue
                     if kind in ("link", "file"):
                         self._copy_file(child_src, child_dst)
                         continue
@@ -1472,6 +1545,127 @@ class CopyWorker(QThread):
                 os.close(dst_fd)
             self._tree_names = None
 
+    # ---- ファイルの種類で絞り込むとき -----------------------------------
+
+    def _copy_flat(self, src: AnchoredPath, flat_dir: Path) -> None:
+        """フォルダー src の中から選んだ種類のファイルを探し、flat_dir に集める。
+
+        フォルダーのたどり方は _copy_tree と同じ（再帰なし・FD 基準・
+        同時に開くフォルダーは一定数）。集めた先での名前が重なる場合は、
+        一時領域の中で「名前 (2)」のように変えておき、公開するときに
+        コピー先の名前と照らし合わせて決め直す。
+        """
+        self.current_stage = "ファイルを探してコピー"
+        os.mkdir(flat_dir, 0o700)
+        flat_fd = os.open(flat_dir, _DIR_OPEN_FLAGS)
+        used = set()
+        src_fd = None
+        self._tree_root_name = flat_dir.name
+        self._tree_names = []  # ハードリンクの記録用（集めた先は1階層）
+        try:
+            root_stat = os.stat(src, follow_symlinks=False)
+            self._source_root_id = (root_stat.st_dev, root_stat.st_ino)
+            src_fd = self._open_source_dir(src, root_stat)
+            src_display = str(src)
+            display_lengths = []
+            st = os.fstat(src_fd)
+            stack = [{"src_id": (st.st_dev, st.st_ino),
+                      "entries": self._list_source(src_fd), "index": 0}]
+            while True:
+                frame = stack[-1]
+                if frame["index"] < len(frame["entries"]):
+                    name, kind = frame["entries"][frame["index"]]
+                    frame["index"] += 1
+                    self._checkpoint()
+                    child_src = AnchoredPath.at(f"{src_display}/{name}", src_fd)
+                    if kind == "file":
+                        if not self.file_filter.matches(name):
+                            continue
+                        staged_name = name
+                        number = 2
+                        while staged_name in used:
+                            staged_name = numbered_name(name, number)
+                            number += 1
+                        used.add(staged_name)
+                        self._flat_names.append((staged_name, name))
+                        child_dst = AnchoredPath.at(f"{flat_dir}/{staged_name}", flat_fd)
+                        self._copy_file(child_src, child_dst)
+                        continue
+                    if kind != "dir":
+                        continue
+                    child_stat = os.stat(child_src, follow_symlinks=False)
+                    if not stat.S_ISDIR(child_stat.st_mode):
+                        continue
+                    child_fd = self._open_source_dir(child_src, child_stat)
+                    os.close(src_fd)
+                    src_fd = child_fd
+                    self._tree_names = []
+                    display_lengths.append(len(src_display))
+                    src_display = f"{src_display}/{name}"
+                    st = os.fstat(src_fd)
+                    stack.append({"src_id": (st.st_dev, st.st_ino),
+                                  "entries": self._list_source(src_fd), "index": 0})
+                    continue
+                stack.pop()
+                if not stack:
+                    break
+                parent = self._open_parent(src_fd, stack[-1]["src_id"], "コピー元")
+                os.close(src_fd)
+                src_fd = parent
+                src_display = src_display[:display_lengths.pop()]
+        finally:
+            if src_fd is not None:
+                os.close(src_fd)
+            os.close(flat_fd)
+            self._tree_names = None
+
+    def _prune_empty_staged_dirs(self, staged_root: Path) -> None:
+        """構成を保って絞り込んだとき、対象のファイルがなく空になったフォルダーを除く。"""
+        root_id = self._root_dst_id
+
+        def visit(fd):
+            with os.scandir(fd) as it:
+                return [e.name for e in it if e.is_dir(follow_symlinks=False)]
+
+        def leave(fd, parent_fd, name):
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) == root_id:
+                return
+            with os.scandir(fd) as it:
+                empty = next(it, None) is None
+            if empty:
+                os.rmdir(name, dir_fd=parent_fd)
+
+        walk_directories(self._staging_dir_fd, staged_root.name, visit, leave)
+
+    def _publish_flat(self, flat_dir: Path, flat_fd: int, target_dir_fd: int) -> None:
+        """集めたファイルを1つずつ、上書きせずにコピー先へ公開する。
+
+        コピー先に同じ名前があれば「名前 (2)」「名前 (3)」… の空いている名前にする。
+        公開は RENAME_NOREPLACE（またはそれと同じく上書きしない方法）で行うので、
+        名前を確かめてから公開するまでの間に同名の項目ができても上書きしない。
+        """
+        self.current_stage = "公開"
+        for staged_name, original in self._flat_names:
+            self._checkpoint()
+            candidate, number = original, 2
+            while True:
+                try:
+                    publish_without_overwrite(
+                        flat_dir / staged_name,
+                        self.destination_parent / candidate,
+                        flat_fd, target_dir_fd, self.log.emit,
+                    )
+                    break
+                except FileExistsError:
+                    candidate = numbered_name(original, number)
+                    number += 1
+                    if number > 10000:
+                        raise
+            if candidate != original:
+                self.flat_renamed += 1
+                self.log.emit(f"同じ名前があるため、名前を変えました: {original} → {candidate}")
+
     # ---- 同名の項目があるとき ------------------------------------------
 
     def _free_target_name(self, exists) -> Path:
@@ -1516,6 +1710,8 @@ class CopyWorker(QThread):
         - シンボリックリンクは辿らない（リンク自体だけを削除する）
         """
         unlinked = {}  # (dev, ino) → この処理で削除した名前の数（ハードリンク用）
+        filtering = self.file_filter is not None
+        deleted_in = []  # フォルダーごとの「中で削除した数」（深さの順）
 
         def unchanged(st) -> bool:
             key = (st.st_dev, st.st_ino)
@@ -1539,6 +1735,12 @@ class CopyWorker(QThread):
                 return
             if not unchanged(st):
                 kind = stat.S_IFMT(st.st_mode)
+                if filtering:
+                    # 絞り込むときは、選んだ種類の通常ファイルで、変更・追加されたものだけ報告する。
+                    # 対象外のファイルは、もともと移動しないので黙って残す。
+                    if kind == stat.S_IFREG and self.file_filter.matches(name):
+                        self.move_kept.append(display)
+                    return
                 if (st.st_dev, st.st_ino) in self._move_records or kind in (stat.S_IFREG, stat.S_IFLNK):
                     self.move_kept.append(display)
                 # それ以外（FIFO など）は、コピーしなかった特殊ファイルとして別に報告済み
@@ -1552,6 +1754,8 @@ class CopyWorker(QThread):
             key = (st.st_dev, st.st_ino)
             unlinked[key] = unlinked.get(key, 0) + 1
             self.move_deleted += 1
+            if deleted_in:
+                deleted_in[-1] += 1
 
         name = self.source.name
         try:
@@ -1566,6 +1770,7 @@ class CopyWorker(QThread):
             return
 
         def visit(fd):
+            deleted_in.append(0)
             base = os.readlink(f"/proc/self/fd/{fd}")
             directories = []
             with os.scandir(fd) as it:
@@ -1578,6 +1783,24 @@ class CopyWorker(QThread):
             return directories
 
         def leave(fd, pfd, dname):
+            deleted_here = deleted_in.pop()
+            if deleted_in:
+                deleted_in[-1] += deleted_here  # 親フォルダーにも数える
+            if filtering:
+                # 絞り込むとき: 選んだフォルダー自体は残す。サブフォルダーは、
+                # 設定がオンで、今回の移動で中身を削除して空になったものだけ削除する。
+                is_root = not deleted_in
+                if is_root or not self.remove_empty_dirs or deleted_here == 0:
+                    return
+                with os.scandir(fd) as it:
+                    if next(it, None) is not None:
+                        return
+                try:
+                    os.rmdir(dname, dir_fd=pfd)
+                    self.removed_empty_dirs += 1
+                except OSError:
+                    pass
+                return
             try:
                 os.rmdir(dname, dir_fd=pfd)
             except OSError:
@@ -1840,6 +2063,7 @@ class CopyWorker(QThread):
         staging_dir_fd = None
         root_dir_fd = None
         source_parent_fd = None
+        flat_fd = None
         try:
             self.current_stage = "コピー前の確認"
             self.current_item = str(self.source)
@@ -1849,7 +2073,18 @@ class CopyWorker(QThread):
                 raise NotADirectoryError(f"コピー先フォルダーがありません: {self.destination_parent}")
             if self.move and not self.verify:
                 raise ValueError("移動モードでは SHA-256 検証が必要です")
-            if target.exists() or target.is_symlink():
+            source_lstat = os.stat(self.source, follow_symlinks=False)
+            # 絞り込んで「1つのフォルダーにまとめる」ときは、ファイルを
+            # コピー先フォルダーに直接入れる（フォルダーそのものは作らない）。
+            flat = (self.file_filter is not None and self.layout == LAYOUT_FLAT
+                    and stat.S_ISDIR(source_lstat.st_mode))
+            if self.file_filter is not None and not stat.S_ISDIR(source_lstat.st_mode):
+                if not (stat.S_ISREG(source_lstat.st_mode)
+                        and self.file_filter.matches(self.source.name)):
+                    raise NoMatch()
+            if flat:
+                target = self.destination_parent
+            elif target.exists() or target.is_symlink():
                 if self.conflict == CONFLICT_RENAME:
                     target = self._free_target_name(lambda n: os.path.lexists(
                         self.destination_parent / n))
@@ -1860,7 +2095,8 @@ class CopyWorker(QThread):
                     raise FileExistsError(f"コピー先に同名の項目があります。上書きしません: {target}")
             self.target = target
 
-            _, self.total_bytes, required_space = scan_source_detail(self.source)
+            _, self.total_bytes, required_space = scan_source_detail(
+                self.source, self.file_filter.matches if self.file_filter else None)
             # 何時間もコピーした後で容量不足になるのを避けるため、先に確認する。
             check_free_space(self.destination_parent, required_space)
             self.started_at = time.monotonic()
@@ -1920,7 +2156,16 @@ class CopyWorker(QThread):
             anchored_source = AnchoredPath.at(self.source, source_parent_fd)
 
             self._decide_sync_mode()
-            self._copy_tree(anchored_source, staged_target)
+            if flat:
+                self._copy_flat(anchored_source, staged_target)
+                if not self._flat_names:
+                    raise NoMatch()
+            else:
+                self._copy_tree(anchored_source, staged_target)
+                if self.file_filter is not None and self._root_dst_id is not None:
+                    self._prune_empty_staged_dirs(staged_target)
+                    if not self.copied_files:
+                        raise NoMatch()
             self._apply_directory_metadata(staged_target)
 
             # ルートがフォルダーの場合、公開後に属性を設定するため FD を保持する。
@@ -1929,7 +2174,11 @@ class CopyWorker(QThread):
                 dir_fd=staging_dir_fd,
                 follow_symlinks=False,
             )
-            if stat.S_ISDIR(staged_stat.st_mode):
+            if flat:
+                flat_fd = os.open(staged_target.name, _DIR_OPEN_FLAGS, dir_fd=staging_dir_fd)
+                if not self.batch_sync:
+                    self._fsync(flat_fd, str(staged_target))
+            elif stat.S_ISDIR(staged_stat.st_mode):
                 root_dir_fd = os.open(
                     staged_target.name, _DIR_OPEN_FLAGS, dir_fd=staging_dir_fd
                 )
@@ -1960,72 +2209,75 @@ class CopyWorker(QThread):
                     "コピー先ディレクトリが公開直前に置き換えられました"
                 )
 
-            while True:
-                try:
-                    published_identity = publish_without_overwrite(
-                        staged_target,
-                        target,
-                        staging_dir_fd,
-                        staging_fd,
-                        self.log.emit,  # 代わりの公開方法を使ったときの記録用
-                    )
-                    break
-                except FileExistsError:
-                    # コピー中に、同じ名前の項目が他の処理で作られた。
-                    # 公開は上書きしない方法で行うので、別の名前で試し直しても安全。
-                    if self.conflict == CONFLICT_RENAME:
-                        target = self._free_target_name(lambda n: self._exists_at(staging_fd, n))
-                        self.target = target
-                        self.log.emit(f"公開の直前に同名の項目ができたため、名前を変えます: {target.name}")
-                        continue
-                    if self.conflict == CONFLICT_SKIP:
-                        raise SkipItem(target)
-                    raise
+            if flat:
+                self._publish_flat(staged_target, flat_fd, staging_fd)
+            else:
+                while True:
+                    try:
+                        published_identity = publish_without_overwrite(
+                            staged_target,
+                            target,
+                            staging_dir_fd,
+                            staging_fd,
+                            self.log.emit,  # 代わりの公開方法を使ったときの記録用
+                        )
+                        break
+                    except FileExistsError:
+                        # コピー中に、同じ名前の項目が他の処理で作られた。
+                        # 公開は上書きしない方法で行うので、別の名前で試し直しても安全。
+                        if self.conflict == CONFLICT_RENAME:
+                            target = self._free_target_name(lambda n: self._exists_at(staging_fd, n))
+                            self.target = target
+                            self.log.emit(f"公開の直前に同名の項目ができたため、名前を変えます: {target.name}")
+                            continue
+                        if self.conflict == CONFLICT_SKIP:
+                            raise SkipItem(target)
+                        raise
 
-            # 公開直後に、コピー先パスと保持FDの親ディレクトリが
-            # 同一のディレクトリ実体を指していることを確認する。
-            published_parent_stat = self.destination_parent.stat()
-            published_parent_fd_stat = os.fstat(staging_fd)
+                # 公開直後に、コピー先パスと保持FDの親ディレクトリが
+                # 同一のディレクトリ実体を指していることを確認する。
+                published_parent_stat = self.destination_parent.stat()
+                published_parent_fd_stat = os.fstat(staging_fd)
 
-            if (
-                published_parent_stat.st_dev != published_parent_fd_stat.st_dev
-                or published_parent_stat.st_ino != published_parent_fd_stat.st_ino
-            ):
-                raise RuntimeError(
-                    "コピー先ディレクトリが公開処理中に置き換えられました。"
-                    "公開済みデータは移動先のディレクトリに残っている可能性があります。"
-                )
-
-            # 公開先の実体が、公開前に確認したステージング対象と
-            # 同一の inode であることを確認する。
-            published_stat = os.stat(
-                target.name,
-                dir_fd=staging_fd,
-                follow_symlinks=False,
-            )
-
-            if (
-                published_stat.st_dev != published_identity[0]
-                or published_stat.st_ino != published_identity[1]
-            ):
-                raise RuntimeError(
-                    "公開先のファイルまたはフォルダーが公開直後の確認で置き換わりました"
-                )
-
-            if root_dir_fd is not None:
-                # 公開までは所有者専用（0700）のまま。公開後に本来の属性を設定する。
-                self.current_stage = "フォルダー属性コピー（公開後）"
-                try:
-                    root_metadata = self._root_directory_metadata(staged_target)
-                    if root_metadata is None:
-                        raise OSError(errno.ENOENT, "フォルダー属性の控えがありません")
-                    root_metadata.apply_to_fd(root_dir_fd)
-                    self._fsync(root_dir_fd, str(target))
-                except OSError as exc:
+                if (
+                    published_parent_stat.st_dev != published_parent_fd_stat.st_dev
+                    or published_parent_stat.st_ino != published_parent_fd_stat.st_ino
+                ):
                     raise RuntimeError(
-                        "コピーは公開済みですが、フォルダーの日時・権限の設定に"
-                        f"失敗しました: {target} ({exc})"
-                    ) from exc
+                        "コピー先ディレクトリが公開処理中に置き換えられました。"
+                        "公開済みデータは移動先のディレクトリに残っている可能性があります。"
+                    )
+
+                # 公開先の実体が、公開前に確認したステージング対象と
+                # 同一の inode であることを確認する。
+                published_stat = os.stat(
+                    target.name,
+                    dir_fd=staging_fd,
+                    follow_symlinks=False,
+                )
+
+                if (
+                    published_stat.st_dev != published_identity[0]
+                    or published_stat.st_ino != published_identity[1]
+                ):
+                    raise RuntimeError(
+                        "公開先のファイルまたはフォルダーが公開直後の確認で置き換わりました"
+                    )
+
+                if root_dir_fd is not None:
+                    # 公開までは所有者専用（0700）のまま。公開後に本来の属性を設定する。
+                    self.current_stage = "フォルダー属性コピー（公開後）"
+                    try:
+                        root_metadata = self._root_directory_metadata(staged_target)
+                        if root_metadata is None:
+                            raise OSError(errno.ENOENT, "フォルダー属性の控えがありません")
+                        root_metadata.apply_to_fd(root_dir_fd)
+                        self._fsync(root_dir_fd, str(target))
+                    except OSError as exc:
+                        raise RuntimeError(
+                            "コピーは公開済みですが、フォルダーの日時・権限の設定に"
+                            f"失敗しました: {target} ({exc})"
+                        ) from exc
 
             # 公開（rename）の結果をディスクに確定させる。これをしないと、
             # 直後の停電で、公開したはずのコピーが消えることがある。
@@ -2065,6 +2317,17 @@ class CopyWorker(QThread):
                 f"{self._verification_note()}\n"
                 f"ディスクへの書き込み: {durability}"
             )
+            if self.file_filter is not None:
+                summary += (
+                    f"\n対象の種類: {self.file_filter.describe()}"
+                    f"\nファイル数: {self.copied_files:,} 件"
+                )
+            if flat:
+                summary += f"\nまとめた場所: {self.destination_parent}"
+                if self.flat_renamed:
+                    summary += f"（同じ名前があったため、{self.flat_renamed:,} 件は名前を変えました）"
+            if self.removed_empty_dirs:
+                summary += f"\n空になったサブフォルダーを削除: {self.removed_empty_dirs:,} 個"
             self.outcome = "success"
             if self.move:
                 self._finish_move(target, summary)
@@ -2090,6 +2353,14 @@ class CopyWorker(QThread):
                 self.completed.emit(
                     f"コピーが完了しました。\n{target}\n\n{summary}"
                 )
+        except NoMatch:
+            self.outcome = "skipped"
+            self.no_match = True
+            message = (f"対象の種類のファイルがなかったため、何もしませんでした。\n{self.source}\n"
+                       f"対象: {self.file_filter.describe() if self.file_filter else ''}")
+            self.log.emit(message.replace("\n", " "))
+            self._write_history(RESULT_NO_MATCH, self.destination_parent, message)
+            self.completed.emit(message)
         except SkipItem:
             self.outcome = "skipped"
             message = f"同名の項目があるため、コピーしませんでした（スキップ）。\n{target}"
@@ -2120,6 +2391,8 @@ class CopyWorker(QThread):
             try:
                 if root_dir_fd is not None:
                     os.close(root_dir_fd)
+                if flat_fd is not None:
+                    os.close(flat_fd)
                 if source_parent_fd is not None:
                     os.close(source_parent_fd)
                 if staging_parent is not None and staging_fd is not None:
@@ -2213,7 +2486,7 @@ class HistoryDialog(QDialog):
         self.result_filter = QComboBox()
         self.result_filter.addItems([
             "すべて", RESULT_SUCCESS, RESULT_SUCCESS_WITH_SKIPS, RESULT_MOVED,
-            RESULT_MOVED_PARTIAL, RESULT_SKIPPED_EXISTING, "エラー", "中止"
+            RESULT_MOVED_PARTIAL, RESULT_SKIPPED_EXISTING, RESULT_NO_MATCH, "エラー", "中止"
         ])
         self.result_filter.currentTextChanged.connect(
             self.apply_filters
@@ -2558,7 +2831,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"UltraCopy for Ubuntu {APP_VERSION}")
-        self.resize(960, 760)
+        self.resize(960, 900)
         self.setAcceptDrops(True)
         self.worker = None
         self._closing = False
@@ -2625,6 +2898,38 @@ class MainWindow(QMainWindow):
         self.move_check.toggled.connect(self.move_toggled)
         grid.addWidget(self.move_check, 4, 1, 1, 2)
         root.addWidget(paths)
+
+        # ファイルの種類で絞り込む
+        self.filter_box = QGroupBox("ファイルの種類で絞り込む（フォルダーの中から、選んだ種類のファイルだけを集める）")
+        self.filter_box.setCheckable(True)
+        self.filter_box.setChecked(False)
+        fl = QGridLayout(self.filter_box)
+        types_row = QHBoxLayout()
+        self.type_checks = {}
+        for name, extensions in FILE_TYPE_GROUPS.items():
+            check = QCheckBox(name)
+            check.setToolTip(" ".join(f".{e}" for e in extensions))
+            self.type_checks[name] = check
+            types_row.addWidget(check)
+        self.extra_ext_edit = QLineEdit()
+        self.extra_ext_edit.setPlaceholderText("その他の拡張子（例: zip, iso）")
+        types_row.addWidget(self.extra_ext_edit, 1)
+        fl.addWidget(QLabel("種類"), 0, 0)
+        fl.addLayout(types_row, 0, 1)
+        self.layout_flat = QRadioButton("1つのフォルダーにまとめる（同じ名前は「名前 (2)」にして、上書きしない）")
+        self.layout_keep = QRadioButton("元のフォルダー構成を保つ（対象のファイルがないフォルダーは作らない）")
+        self.layout_flat.setChecked(True)
+        fl.addWidget(QLabel("並べ方"), 1, 0)
+        fl.addWidget(self.layout_flat, 1, 1)
+        fl.addWidget(self.layout_keep, 2, 1)
+        self.remove_empty_check = QCheckBox(
+            "移動で空になったサブフォルダーを削除する（選んだフォルダー自体と、もともと空のフォルダーは残す）"
+        )
+        fl.addWidget(self.remove_empty_check, 3, 1)
+        fl.addWidget(QLabel("サブフォルダーの中も探します。対象外のファイルはそのまま残ります。"), 4, 1)
+        self.filter_box.toggled.connect(self.update_filter_controls)
+        root.addWidget(self.filter_box)
+        self.update_filter_controls()
 
         actions = QHBoxLayout()
         self.start_btn = QPushButton("コピー開始")
@@ -2755,6 +3060,32 @@ class MainWindow(QMainWindow):
             self.verify_check.setChecked(True)
         self.verify_check.setEnabled(not checked)
         self.start_btn.setText("移動開始" if checked else "コピー開始")
+        if hasattr(self, "remove_empty_check"):
+            self.update_filter_controls()
+
+    def update_filter_controls(self, *args):
+        # 空フォルダーの削除は、絞り込んで移動するときだけ意味がある
+        enabled = self.filter_box.isChecked() and self.move_check.isChecked()
+        self.remove_empty_check.setEnabled(enabled)
+        if not enabled:
+            self.remove_empty_check.setChecked(False)
+
+    def current_file_filter(self):
+        """画面の設定から絞り込みを作る。絞り込まないなら None、種類が空なら False。"""
+        if not self.filter_box.isChecked():
+            return None
+        extensions, labels = set(), []
+        for name, check in self.type_checks.items():
+            if check.isChecked():
+                extensions |= set(FILE_TYPE_GROUPS[name])
+                labels.append(name)
+        extra = parse_extensions(self.extra_ext_edit.text())
+        if extra:
+            extensions |= extra
+            labels.append("その他")
+        if not extensions:
+            return False
+        return FileFilter(extensions, "・".join(labels))
 
     # ---- 右クリックメニュー ------------------------------------------
 
@@ -2873,6 +3204,13 @@ class MainWindow(QMainWindow):
         if not destination.is_dir():
             QMessageBox.warning(self, "コピー先エラー", "コピー先には既存のフォルダーを指定してください。")
             return
+        file_filter = self.current_file_filter()
+        if file_filter is False:
+            QMessageBox.warning(self, "種類を選んでください",
+                                "「ファイルの種類で絞り込む」がオンです。写真・動画などの種類を選ぶか、"
+                                "拡張子を入力してください。")
+            return
+        layout = LAYOUT_FLAT if self.layout_flat.isChecked() else LAYOUT_KEEP
         problems = self._check_sources(sources, destination)
         if problems:
             QMessageBox.warning(self, "コピー元エラー",
@@ -2883,6 +3221,8 @@ class MainWindow(QMainWindow):
         # 同名の項目（コピー先に既にあるもの、一覧の中で名前が重なるもの）
         conflicts, seen = [], set()
         for source in sources:
+            if file_filter and layout == LAYOUT_FLAT and source.is_dir() and not source.is_symlink():
+                continue  # まとめるときは、ファイルごとに自動で名前を変える
             if os.path.lexists(destination / source.name) or source.name in seen:
                 conflicts.append(source.name)
             seen.add(source.name)
@@ -2894,9 +3234,12 @@ class MainWindow(QMainWindow):
 
         move = self.move_check.isChecked()
         if move:
+            what = (f"選んだ種類（{file_filter.describe()}）のファイルだけを移動します。"
+                    + ("空になったサブフォルダーは削除します。" if self.remove_empty_check.isChecked() else "")
+                    + "\n\n") if file_filter else ""
             answer = QMessageBox.question(
                 self, "移動の確認",
-                f"{len(sources)} 件を移動します。\n\n"
+                f"{len(sources)} 件を移動します。\n{what}\n"
                 "コピーと SHA-256 検証、ディスクへの書き込み確定がすべて成功した項目だけを、"
                 "コピー元から削除します。検証の後に変更された項目は削除せずに残します。\n\n"
                 "移動を始めますか？",
@@ -2917,7 +3260,14 @@ class MainWindow(QMainWindow):
         self._run_settings = {
             "destination": destination, "verify": verify_enabled,
             "conflict": conflict_mode, "move": move,
+            "file_filter": file_filter or None, "layout": layout,
+            "remove_empty_dirs": self.remove_empty_check.isChecked(),
         }
+        if file_filter:
+            self.append_log(
+                f"絞り込み: {file_filter.describe()} / 並べ方: "
+                + ("1つのフォルダーにまとめる" if layout == LAYOUT_FLAT else "元のフォルダー構成を保つ")
+            )
         self._queue = list(sources)
         self._queue_total = len(sources)
         self._queue_index = 0
@@ -2942,6 +3292,7 @@ class MainWindow(QMainWindow):
         self.worker = CopyWorker(
             source, settings["destination"], settings["verify"],
             settings["conflict"], settings["move"],
+            settings["file_filter"], settings["layout"], settings["remove_empty_dirs"],
         )
         self.worker.finished.connect(self._on_worker_finished)
         self.worker.progress.connect(self.update_progress)
@@ -3002,10 +3353,13 @@ class MainWindow(QMainWindow):
                 if worker.skipped_items or worker.move_kept or worker.move_kept_dirs:
                     note = "（元に残した項目・コピーしなかった項目あり）"
                     warnings += 1
+                elif worker.file_filter is not None:
+                    note = f"（{worker.copied_files:,} 件）"
                 elif target.name != worker.source.name:
                     note = f"（{target.name} として）"
             elif outcome == "skipped":
-                note = "（同名の項目があるためスキップ）"
+                note = ("（対象の種類のファイルなし）" if worker.no_match
+                        else "（同名の項目があるためスキップ）")
             elif outcome == "error":
                 note = "（エラー: " + message.splitlines()[0][:80] + "）" if message else "（エラー）"
             lines.append(f"{labels[outcome]} {worker.source.name}{note}")
@@ -3036,7 +3390,8 @@ class MainWindow(QMainWindow):
             skipped = len(worker.skipped_items)
             kept = len(worker.move_kept) + worker.move_kept_dirs
             if outcome == "skipped":
-                self.status_label.setText("スキップ（同名の項目あり）")
+                self.status_label.setText(
+                    "対象の種類のファイルなし" if worker.no_match else "スキップ（同名の項目あり）")
             elif skipped:
                 self.status_label.setText(f"完了（コピーしなかった特殊ファイル {skipped:,} 件）")
             elif kept:
@@ -3046,7 +3401,7 @@ class MainWindow(QMainWindow):
             if self._closing:
                 return
             if outcome == "skipped":
-                QMessageBox.information(self, "スキップ", message)
+                QMessageBox.information(self, "該当なし" if worker.no_match else "スキップ", message)
             elif skipped:
                 # 見落とさないよう、通常の完了とは別のアイコン（注意）で表示する。
                 QMessageBox.warning(self, "コピー完了（一部スキップ）", message)
@@ -3091,7 +3446,7 @@ class MainWindow(QMainWindow):
         self.resume_btn.setEnabled(False)
         self.cancel_btn.setEnabled(running)
         for widget in (*self._source_buttons, self._dest_btn, self.dest_edit,
-                       self.move_check, self.source_list):
+                       self.move_check, self.source_list, self.filter_box):
             widget.setEnabled(not running)
         self.verify_check.setEnabled(not running and not self.move_check.isChecked())
 
