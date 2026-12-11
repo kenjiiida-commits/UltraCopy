@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QRadioButton,
 )
 
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.10.0"
 CHUNK_SIZE = 4 *  1024 * 1024
 DATA_DIR = Path.home() / ".local" / "share" / "ultracopy"
 DB_PATH = DATA_DIR / "history.sqlite3"
@@ -491,8 +491,14 @@ def scan_source(source: Path) -> tuple[int, int]:
     return count, total
 
 
-def scan_source_detail(source: Path, matches=None) -> tuple[int, int, int]:
+class ScanStopped(Exception):
+    """容量の見積もりを途中でやめた。"""
+
+
+def scan_source_detail(source: Path, matches=None, should_stop=None) -> tuple[int, int, int]:
     """(ファイル数, 合計サイズ, 必要な容量の下限) を返す。
+
+    should_stop: 呼ぶと True を返すとき、ScanStopped を送って途中でやめる。
 
     必要な容量の下限は、実際に使われているブロック（穴の部分は数えない）の合計で、
     ハードリンクされたファイルは1回だけ数える。
@@ -522,6 +528,8 @@ def scan_source_detail(source: Path, matches=None) -> tuple[int, int, int]:
             add(st)
         return count, total, allocated
     def visit(fd):
+        if should_stop is not None and should_stop():
+            raise ScanStopped()
         directories = []
         with os.scandir(fd) as it:
             entries = list(it)
@@ -548,6 +556,47 @@ def scan_source_detail(source: Path, matches=None) -> tuple[int, int, int]:
     finally:
         os.close(parent_fd)
     return count, total, allocated
+
+
+def describe_size_for_compare(path: Path, matches=None) -> str:
+    """同名スキップのときに並べて見せる「大きさ」の説明。"""
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return "不明"
+    if stat.S_ISLNK(st.st_mode):
+        return "シンボリックリンク"
+    count, total, _ = scan_source_detail(path, matches)
+    if stat.S_ISDIR(st.st_mode):
+        return f"{count:,} 件・{total:,} バイト"
+    return f"{total:,} バイト"
+
+
+# 読み取りの失敗（ディスクの劣化・取り出しなど）を表す errno
+READ_FAILURE_ERRNOS = {errno.EIO, getattr(errno, "ENOMEDIUM", 123)}
+
+
+def read_failure_errno(exc):
+    """例外（とその原因）が読み書きの失敗なら errno を返す。"""
+    seen = 0
+    while exc is not None and seen < 5:
+        if isinstance(exc, OSError) and exc.errno in READ_FAILURE_ERRNOS:
+            return exc.errno
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return None
+
+
+def read_failure_advice(code) -> str:
+    if code == getattr(errno, "ENOMEDIUM", 123):
+        return ("\n\n【考えられる原因】ディスク（CD/DVD など）が取り出されたか、"
+                "ドライブが読み取れない状態です。入れ直してから、もう一度お試しください。")
+    return ("\n\n【考えられる原因】コピー元のディスク（CD/DVD・USBメモリなど）が"
+            "劣化しているか、汚れや傷で読み取れない部分があるかもしれません。\n"
+            "・ディスクの汚れを拭く、別のドライブやUSB差込口で試す、と読めることがあります。\n"
+            "・ddrescue などの専用の道具で、読める所だけ取り出す方法があります"
+            "（Ubuntu では「sudo apt install gddrescue」で入ります）。\n"
+            "・まれに、コピー先のディスクの故障でも同じエラーになります。")
 
 
 def check_free_space(destination_parent: Path, required: int) -> None:
@@ -1034,6 +1083,7 @@ class CopyWorker(QThread):
         self.copied_files = 0          # コピーした通常ファイルの数
         self.removed_empty_dirs = 0    # 削除した空のサブフォルダーの数
         self.no_match = False
+        self.skip_sizes = None         # 同名スキップ: (既存の大きさ, コピー元の大きさ)
         self._flat_names = []          # まとめるとき: (一時領域での名前, 元の名前)
         self.flat_renamed = 0          # まとめるとき: 名前を変えて公開した数
         self._cancel = False
@@ -1063,6 +1113,9 @@ class CopyWorker(QThread):
         self.read_methods: dict[str, int] = {}
         self._copy_buffer = None
         self._use_cfr = True
+        # copy_file_range が使えないと分かったか（EXDEV なら以降のファイルでも使わない）
+        self._cfr_unavailable = False
+        self._cfr_fallback_logged = False
         self._last_progress_at = 0.0
         self._cache_warning_shown = False
         self.current_stage = "コピー準備"
@@ -1169,7 +1222,7 @@ class CopyWorker(QThread):
         self.current_item = str(src_path)
         with self._open_source_stream(src_path) as src, self._create_destination_stream(dst_path) as dst:
             src_fd, dst_fd = src.fileno(), dst.fileno()
-            self._use_cfr = hasattr(os, "copy_file_range")
+            self._use_cfr = hasattr(os, "copy_file_range") and not self._cfr_unavailable
             position = 0
             for start, length in self._data_segments(src_fd):
                 if start > position:
@@ -1236,9 +1289,18 @@ class CopyWorker(QThread):
                     }
                     if exc.errno not in fallback_errors:
                         raise
-                    self.log.emit(
-                        f"高速コピー非対応のため通常コピーに切替: {src_path.name} ({exc})"
-                    )
+                    if exc.errno == errno.EXDEV:
+                        # 別のディスクどうし: 以降のファイルでも試さない
+                        self._cfr_unavailable = True
+                    if not self._cfr_fallback_logged:
+                        # 1回のコピー（コピー元とコピー先の組み合わせ）につき1回だけ知らせる
+                        self._cfr_fallback_logged = True
+                        reason = ("コピー元とコピー先が別のディスクのため"
+                                  if exc.errno == errno.EXDEV else f"{exc}")
+                        self.log.emit(
+                            f"お知らせ: 高速コピー（copy_file_range）が使えないため、"
+                            f"通常の読み書きでコピーします（{reason}）。安全性は変わりません。"
+                        )
                     self._use_cfr = False
                     continue
                 if copied == 0:
@@ -2048,10 +2110,13 @@ class CopyWorker(QThread):
             f"{format_skipped(self.skipped_items, SKIP_HISTORY_LIMIT)}"
         )
 
-    def _write_history(self, result: str, target: Path, details: str):
+    def _write_history(self, result: str, target: Path, details: str,
+                       elapsed=None):
         if self._history_written:
             return
-        elapsed = max(time.monotonic() - self.started_at, 0.0)
+        if elapsed is None:
+            elapsed = (max(time.monotonic() - self.started_at, 0.0)
+                       if self.started_at else 0.0)
         record_history(self.source, target, result, self.done_bytes,
                        elapsed, self._verification_result, details)
         self._history_written = True
@@ -2065,6 +2130,7 @@ class CopyWorker(QThread):
         source_parent_fd = None
         flat_fd = None
         try:
+            self.started_at = time.monotonic()
             self.current_stage = "コピー前の確認"
             self.current_item = str(self.source)
             if not self.source.exists() and not self.source.is_symlink():
@@ -2359,13 +2425,21 @@ class CopyWorker(QThread):
             message = (f"対象の種類のファイルがなかったため、何もしませんでした。\n{self.source}\n"
                        f"対象: {self.file_filter.describe() if self.file_filter else ''}")
             self.log.emit(message.replace("\n", " "))
-            self._write_history(RESULT_NO_MATCH, self.destination_parent, message)
+            self._write_history(RESULT_NO_MATCH, self.destination_parent, message, elapsed=0.0)
             self.completed.emit(message)
         except SkipItem:
             self.outcome = "skipped"
-            message = f"同名の項目があるため、コピーしませんでした（スキップ）。\n{target}"
+            matches = self.file_filter.matches if self.file_filter else None
+            existing = describe_size_for_compare(target, matches)
+            original = describe_size_for_compare(self.source, matches)
+            self.skip_sizes = (existing, original)
+            message = (f"同名の項目があるため、コピーしませんでした（スキップ）。\n{target}\n"
+                       f"既存：{existing}／コピー元：{original}")
+            if existing != original:
+                message += ("\n※ 大きさが違います。既存のものは途中までしかコピーされていないか、"
+                            "別の内容かもしれません。中身を確かめてください。")
             self.log.emit(message.replace("\n", " "))
-            self._write_history(RESULT_SKIPPED_EXISTING, target, message)
+            self._write_history(RESULT_SKIPPED_EXISTING, target, message, elapsed=0.0)
             self.result_message = message
             self.completed.emit(message)
         except InterruptedError as exc:
@@ -2382,7 +2456,10 @@ class CopyWorker(QThread):
             detail = (f"{type(exc).__name__}: {exc}"
                       f"\n処理段階: {self.current_stage}"
                       f"\n対象: {self.current_item}")
-            self.log.emit("エラー詳細: " + detail)
+            code = read_failure_errno(exc)
+            if code is not None:
+                detail += read_failure_advice(code)
+            self.log.emit("エラー詳細: " + detail.replace("\n\n", "\n"))
             self._write_history("エラー", target, detail + self._skipped_note())
             self.failed.emit(
                 detail + "\n\n一時コピー領域の清掃を行います。"
@@ -2430,7 +2507,11 @@ class CopyWorker(QThread):
 
 
 
-def load_history(limit: int = 500) -> list[tuple]:
+# 履歴画面の「表示する件数」（None はすべて）
+HISTORY_LIMIT_CHOICES = [("新しい500件", 500), ("新しい5,000件", 5000), ("すべて", None)]
+
+
+def load_history(limit: int | None = 500) -> list[tuple]:
     """Load recent copy history without modifying the database."""
     if not DB_PATH.exists():
         return []
@@ -2442,8 +2523,55 @@ def load_history(limit: int = 500) -> list[tuple]:
                FROM copy_history
                ORDER BY id DESC
                LIMIT ?""",
-            (limit,),
+            (-1 if limit is None else limit,),
         ).fetchall()
+
+
+def count_history() -> int:
+    if not DB_PATH.exists():
+        return 0
+    with sqlite3.connect(DB_PATH) as db:
+        return db.execute("SELECT COUNT(*) FROM copy_history").fetchone()[0]
+
+
+def format_elapsed_for_csv(value) -> str:
+    """CSV の所要時間（秒）は小数点以下3桁までにする。"""
+    try:
+        return f"{float(value):.3f}"
+    except (TypeError, ValueError):
+        return ""
+
+
+class QueueSizeScanner(QThread):
+    """まとめてコピーする前に、全体の量（バイト数）を数える。
+
+    光ディスクなどで、コピー中に別の読み取りが割り込んで遅くならないよう、
+    コピーを始める前に数え終える。
+    """
+    item_sized = Signal(int, object)   # (順番, バイト数)
+
+    def __init__(self, sources, matches=None):
+        super().__init__()
+        self.sources = list(sources)
+        self.matches = matches
+        self.sizes = [0] * len(self.sources)
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        for index, source in enumerate(self.sources):
+            if self._stop:
+                return
+            try:
+                _, total, _ = scan_source_detail(source, self.matches, lambda: self._stop)
+            except ScanStopped:
+                return
+            except Exception:
+                total = 0
+            self.sizes[index] = total
+            self.item_sized.emit(index, total)
 
 
 class HistoryDialog(QDialog):
@@ -2455,12 +2583,22 @@ class HistoryDialog(QDialog):
         self.resize(1150, 680)
         self.rows = []
         self.filtered_rows = []
+        self.total_count = 0
 
         layout = QVBoxLayout(self)
 
         top = QHBoxLayout()
         top.addWidget(QLabel("コピー履歴"))
+        self.count_label = QLabel("")
+        top.addWidget(self.count_label)
         top.addStretch()
+
+        top.addWidget(QLabel("表示する件数:"))
+        self.limit_combo = QComboBox()
+        for label, limit in HISTORY_LIMIT_CHOICES:
+            self.limit_combo.addItem(label, limit)
+        self.limit_combo.currentIndexChanged.connect(self.load_records)
+        top.addWidget(self.limit_combo)
 
         refresh_button = QPushButton("再読み込み")
         refresh_button.clicked.connect(self.load_records)
@@ -2561,8 +2699,10 @@ class HistoryDialog(QDialog):
 
     def load_records(self):
         """Reload all history records from SQLite."""
+        limit = self.limit_combo.currentData()
         try:
-            self.rows = load_history()
+            self.rows = load_history(limit)
+            self.total_count = count_history()
         except Exception as exc:
             QMessageBox.warning(
                 self, "履歴読み込みエラー", str(exc)
@@ -2602,12 +2742,22 @@ class HistoryDialog(QDialog):
             filtered.append(record)
 
         self.filtered_rows = filtered
+        shown = len(self.rows)
+        if shown < self.total_count:
+            text = f"（全 {self.total_count:,} 件のうち新しい {shown:,} 件を読み込み"
+        else:
+            text = f"（全 {self.total_count:,} 件"
+        if len(filtered) != shown:
+            text += f"、条件に合うもの {len(filtered):,} 件"
+        self.count_label.setText(text + "）")
+
+        # 件数が多くても速く表示できるよう、まとめて行を作ってから一度に描き直す。
+        self.table.setUpdatesEnabled(False)
+        self.table.blockSignals(True)
         self.table.setRowCount(0)
+        self.table.setRowCount(len(self.filtered_rows))
 
-        for record in self.filtered_rows:
-            row_number = self.table.rowCount()
-            self.table.insertRow(row_number)
-
+        for row_number, record in enumerate(self.filtered_rows):
             values = [
                 str(record[0]),
                 str(record[1]),
@@ -2625,6 +2775,9 @@ class HistoryDialog(QDialog):
                 if column == 2 and record[4] == RESULT_SUCCESS_WITH_SKIPS:
                     item.setForeground(QColor("#b36b00"))
                 self.table.setItem(row_number, column, item)
+
+        self.table.blockSignals(False)
+        self.table.setUpdatesEnabled(True)
 
         if self.filtered_rows:
             self.table.selectRow(0)
@@ -2687,7 +2840,7 @@ class HistoryDialog(QDialog):
                         record[2],
                         record[3],
                         record[5],
-                        record[6],
+                        format_elapsed_for_csv(record[6]),
                         record[7],
                         record[8],
                     ])
@@ -2695,15 +2848,15 @@ class HistoryDialog(QDialog):
             QMessageBox.information(
                 self,
                 "CSV出力完了",
-                f"{len(self.filtered_rows)}件の履歴を保存しました。\\n"
-                f"保存先:\\n{filename}"
+                f"{len(self.filtered_rows):,} 件の履歴を保存しました。\n"
+                f"保存先:\n{filename}"
             )
 
         except Exception as exc:
             QMessageBox.critical(
                 self,
                 "CSV出力エラー",
-                f"CSVファイルを保存できませんでした。\\n{exc}"
+                f"CSVファイルを保存できませんでした。\n{exc}"
             )
 
     def show_selected_details(
@@ -2834,6 +2987,10 @@ class MainWindow(QMainWindow):
         self.resize(960, 900)
         self.setAcceptDrops(True)
         self.worker = None
+        self.scanner = None
+        self._finished_bytes = 0
+        self._item_sizes = []
+        self._queue_started_at = 0.0
         self._closing = False
         # 待ち行列
         self._queue: list[Path] = []
@@ -2966,14 +3123,18 @@ class MainWindow(QMainWindow):
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
         self.status_label = QLabel("待機中")
+        # まとめてコピーするときの「今の項目」の進み具合
+        self.item_label = QLabel("")
+        self.item_label.setVisible(False)
         self.speed_label = QLabel("速度: —")
         self.bytes_label = QLabel("転送量: —")
         self.eta_label = QLabel("残り時間: —")
         sg.addWidget(self.progress, 0, 0, 1, 3)
         sg.addWidget(self.status_label, 1, 0, 1, 3)
-        sg.addWidget(self.speed_label, 2, 0)
-        sg.addWidget(self.bytes_label, 2, 1)
-        sg.addWidget(self.eta_label, 2, 2)
+        sg.addWidget(self.item_label, 2, 0, 1, 3)
+        sg.addWidget(self.speed_label, 3, 0)
+        sg.addWidget(self.bytes_label, 3, 1)
+        sg.addWidget(self.eta_label, 3, 2)
         root.addWidget(status)
 
         root.addWidget(QLabel("処理ログ"))
@@ -3126,15 +3287,46 @@ class MainWindow(QMainWindow):
         bar = self.log_view.verticalScrollBar()
         bar.setValue(bar.maximum())
 
+    def overall_amounts(self, item_done=0, item_total=None):
+        """全体の (済んだバイト数, 合計バイト数) を返す。
+
+        終わった項目は実際に運んだ量で数える（スキップは 0、エラーは途中まで）。
+        今の項目と、まだの項目は見積もり（今の項目はコピー側で数えた量）を使う。
+        """
+        current = self._queue_index - 1
+        sizes = self._item_sizes
+        if item_total is None:
+            item_total = sizes[current] if 0 <= current < len(sizes) else 0
+        pending = sum(sizes[current + 1:]) if current + 1 < len(sizes) else 0
+        done = self._finished_bytes + item_done
+        return done, self._finished_bytes + max(item_total, item_done) + pending
+
     def update_progress(self, done, total, speed, current):
-        percent = done * 100 / total if total > 0 else 100.0
+        multi = self._queue_total > 1
+        if multi:
+            all_done, all_total = self.overall_amounts(done, total)
+        else:
+            all_done, all_total = done, total
+        percent = all_done * 100 / all_total if all_total > 0 else 100.0
         self.progress.setValue(min(1000, int(percent * 10)))
-        prefix = f"[{self._queue_index}/{self._queue_total}] " if self._queue_total > 1 else ""
-        self.status_label.setText(f"{prefix}{percent:.1f}%  |  {current}")
         self.speed_label.setText(f"速度: {self.format_size(speed)}/秒")
-        self.bytes_label.setText(f"転送量: {self.format_size(done)} / {self.format_size(total)}")
-        remaining = max(total - done, 0)
-        self.eta_label.setText(f"残り時間: {self.format_time(remaining / speed) if speed > 0 else '計算中'}")
+        self.bytes_label.setText(
+            f"転送量: {self.format_size(all_done)} / {self.format_size(all_total)}")
+        if multi:
+            item_percent = done * 100 / total if total > 0 else 100.0
+            self.status_label.setText(
+                f"全体 {percent:.1f}%（{self._queue_index}/{self._queue_total} 件目）")
+            self.item_label.setText(
+                f"今の項目: {item_percent:.1f}%（{self.format_size(done)} / "
+                f"{self.format_size(total)}）  |  {current}")
+            # 全体の残り時間は、始めてからの平均（検証の時間も含む）で見積もる
+            elapsed = time.monotonic() - self._queue_started_at
+            rate = all_done / elapsed if elapsed > 0 and all_done > 0 else 0
+        else:
+            self.status_label.setText(f"{percent:.1f}%  |  {current}")
+            rate = speed
+        remaining = max(all_total - all_done, 0)
+        self.eta_label.setText(f"残り時間: {self.format_time(remaining / rate) if rate > 0 else '計算中'}")
 
     @staticmethod
     def format_size(value):
@@ -3273,8 +3465,49 @@ class MainWindow(QMainWindow):
         self._queue_index = 0
         self._cancel_queue = False
         self._results = []
+        self._finished_bytes = 0
+        self._item_sizes = [0] * len(sources)
+        self._queue_started_at = time.monotonic()
         self.set_running(True)
         self.progress.setValue(0)
+        self.item_label.setText("")
+        self.item_label.setVisible(len(sources) > 1)
+        if len(sources) > 1:
+            # 全体の量を先に数えてから始める
+            self.pause_btn.setEnabled(False)
+            self.status_label.setText(f"全体の量を計算中…（{len(sources)} 件）")
+            self.bytes_label.setText("転送量: —")
+            self.eta_label.setText("残り時間: —")
+            self.scanner = QueueSizeScanner(
+                sources, file_filter.matches if file_filter else None)
+            self.scanner.item_sized.connect(self._on_item_sized)
+            self.scanner.finished.connect(self._on_scan_finished)
+            self.scanner.start()
+        else:
+            self._start_next()
+
+    def _on_item_sized(self, index, total):
+        if 0 <= index < len(self._item_sizes):
+            self._item_sizes[index] = total
+            known = sum(self._item_sizes[:index + 1])
+            self.status_label.setText(
+                f"全体の量を計算中…（{index + 1}/{self._queue_total} 件、"
+                f"ここまで {self.format_size(known)}）")
+
+    def _on_scan_finished(self):
+        scanner = self.scanner
+        if scanner is not None:
+            scanner.wait()
+            self._item_sizes = list(scanner.sizes)
+        self.scanner = None
+        if self._closing:
+            self.close()
+            return
+        if not self._cancel_queue:
+            self.append_log(f"全体の量: {self.format_size(sum(self._item_sizes))}"
+                            f"（{self._queue_total} 件）")
+            self.pause_btn.setEnabled(True)
+        self._queue_started_at = time.monotonic()
         self._start_next()
 
     # ---- 待ち行列 ------------------------------------------------------
@@ -3299,9 +3532,16 @@ class MainWindow(QMainWindow):
         self.worker.log.connect(self.append_log)
         self.worker.completed.connect(self._on_item_message)
         self.worker.failed.connect(self._on_item_message)
-        self.progress.setValue(0)
-        prefix = f"[{self._queue_index}/{self._queue_total}] " if self._queue_total > 1 else ""
-        self.status_label.setText(f"{prefix}コピー準備中…")
+        if self._queue_total > 1:
+            all_done, all_total = self.overall_amounts()
+            self.progress.setValue(min(1000, int(all_done * 1000 / all_total)) if all_total else 0)
+            self.status_label.setText(
+                f"全体 {all_done * 100 / all_total if all_total else 0:.1f}%"
+                f"（{self._queue_index}/{self._queue_total} 件目）")
+            self.item_label.setText(f"今の項目: 準備中…  |  {source.name}")
+        else:
+            self.progress.setValue(0)
+            self.status_label.setText("コピー準備中…")
         self.worker.start()
 
     def _on_item_message(self, message):
@@ -3319,6 +3559,8 @@ class MainWindow(QMainWindow):
         if worker is None:
             return
         outcome = worker.outcome or "error"
+        # 全体の進捗: 終わった項目は実際に運んだ量で数える
+        self._finished_bytes += worker.done_bytes if outcome != "skipped" else 0
         self._results.append((worker, outcome, self._last_message))
         if outcome == "canceled":
             self._cancel_queue = True
@@ -3331,6 +3573,13 @@ class MainWindow(QMainWindow):
         results = self._results
         if not results:
             return
+        if self._queue_total > 1:
+            # 終わったら、全体で実際に運んだ量を出す
+            self.item_label.setText("")
+            self.item_label.setVisible(False)
+            self.bytes_label.setText(f"転送量: {self.format_size(self._finished_bytes)}（全体）")
+            self.eta_label.setText(
+                f"かかった時間: {self.format_time(time.monotonic() - self._queue_started_at)}")
         # 終わった項目（成功・スキップ）は一覧から外す。エラーや未実施の項目は、
         # やり直せるように残す。
         done = {str(w.source) for w, outcome, _ in results if outcome in ("success", "skipped")}
@@ -3430,6 +3679,12 @@ class MainWindow(QMainWindow):
             self.resume_btn.setEnabled(False)
 
     def cancel_copy(self):
+        if self.scanner is not None and self.scanner.isRunning():
+            self._cancel_queue = True
+            self._queue = []
+            self.scanner.stop()
+            self.status_label.setText("中止しました（まだコピーしていません）")
+            return
         if self.worker and self.worker.isRunning():
             answer = QMessageBox.question(
                 self, "中止",
@@ -3486,6 +3741,14 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         """コピー中にウィンドウを閉じた場合は、中止と清掃を待ってから終了する。"""
+        if self.scanner is not None and self.scanner.isRunning():
+            # まだコピーしていない（量を数えているだけ）ので、止めて待つだけでよい
+            self._closing = True
+            self._cancel_queue = True
+            self.scanner.stop()
+            self.scanner.wait()
+            event.accept()
+            return
         if self.worker is None or not self.worker.isRunning():
             event.accept()
             return
