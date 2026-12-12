@@ -11,6 +11,12 @@ D. 読み取りエラー（EIO・ENOMEDIUM）では、ディスクの劣化や d
    - 例外の原因（__cause__）をたどっても見つける。ほかのエラーには付けない
 E. 履歴の CSV の所要時間は小数点以下3桁。件数を選んで読み込める（すべても可）
 F. 全体の量の見積もりは途中でやめられる
+H. CD/DVD など書き込めない場所からのコピーでは、コピー先を書き換えられるようにする
+   （所有者の書き込み権限だけを足す。設定オフ・書き込める場所からのコピーでは権限をそのまま写す）
+I. 救出モード: 読めない（EIO）ファイルだけ飛ばして、読める分をコピー・検証して公開する
+   - 途中まで書いたコピー先は残さない。一覧を完了メッセージと履歴に出す
+   - オフのとき・ディスクが取り出されたとき・ほかのエラーでは、これまでどおり止める
+   - 1つのフォルダーにまとめるときも動く。移動では使わない
 G. 画面: まとめてコピーのとき、バー・転送量は全体の数字で、今の項目は別の行
    （本物の PySide6 があるときだけ）
 """
@@ -214,6 +220,161 @@ def test_scan_stop(base):
     check(scanner.sizes == [50, 10, 0], f"項目ごとの量を数える（{scanner.sizes}）")
 
 
+def mode_of(path):
+    return oct(os.stat(path, follow_symlinks=False).st_mode & 0o7777)
+
+
+def make_readonly_tree(root):
+    (root / "100CANON").mkdir(parents=True)
+    (root / "100CANON" / "IMG_0001.JPG").write_bytes(b"jpeg" * 100)
+    (root / "readme.txt").write_text("disc")
+    os.link(root / "readme.txt", root / "readme_link.txt")
+    os.symlink("readme.txt", root / "sym")
+    for p in (root / "100CANON" / "IMG_0001.JPG", root / "readme.txt"):
+        p.chmod(0o444)
+    (root / "100CANON").chmod(0o555)
+    root.chmod(0o555)
+    return root
+
+
+def unlock(root):
+    for dirpath, dirnames, filenames in os.walk(root):
+        os.chmod(dirpath, 0o755)
+
+
+def test_writable_from_readonly(base):
+    print("\n--- H. 書き込めない場所からのコピー ---")
+    src = make_readonly_tree(base / "h_src" / "デジカメ１")
+
+    def copy(label, option, readonly):
+        dst = base / f"h_dst_{label}"
+        dst.mkdir()
+        with patch.object(main, "source_is_read_only", lambda path: readonly):
+            worker = main.CopyWorker(src, dst, True, writable_from_readonly=option)
+            logs = []
+            worker.log.connect(logs.append)
+            worker.run()
+        return worker, dst / src.name, logs
+
+    worker, out, logs = copy("on", True, True)
+    check(worker.outcome == "success", "書き込めない場所から、設定オンでコピーが成功する（検証つき）")
+    check(mode_of(out) == "0o755" and mode_of(out / "100CANON") == "0o755",
+          f"フォルダーは書き込めるようになる（{mode_of(out)}, {mode_of(out / '100CANON')}）")
+    check(mode_of(out / "100CANON" / "IMG_0001.JPG") == "0o644" and mode_of(out / "readme.txt") == "0o644",
+          "ファイルは所有者だけ書き込めるようになる（0o444 → 0o644）")
+    check(os.stat(out / "readme.txt").st_ino == os.stat(out / "readme_link.txt").st_ino,
+          "ハードリンクは保たれる")
+    check(os.readlink(out / "sym") == "readme.txt", "シンボリックリンクはそのまま")
+    check(any("読み取り専用を外す" in m for m in logs), "ログで知らせる")
+    (out / "readme.txt").write_text("edit")
+    tmp = out / "100CANON" / "new.txt"
+    tmp.write_text("x")
+    tmp.unlink()
+    check(True, "コピー先のファイルを書き換え・フォルダーに追加削除できる")
+    unlock(out)
+
+    worker, out, logs = copy("off", False, True)
+    check(worker.outcome == "success" and mode_of(out) == "0o555"
+          and mode_of(out / "100CANON" / "IMG_0001.JPG") == "0o444",
+          "設定オフなら、これまでどおり権限をそのまま写す")
+    unlock(out)
+
+    worker, out, logs = copy("rw", True, False)
+    check(worker.outcome == "success" and mode_of(out / "readme.txt") == "0o444"
+          and not any("読み取り専用を外す" in m for m in logs),
+          "書き込める場所からのコピーでは、設定オンでも権限をそのまま写す")
+    unlock(out)
+
+    check(main.source_is_read_only(base) is False, "ふつうのディスクは書き込める場所と判定する")
+    check(main.source_is_read_only(base / "ない") is False, "存在しない場所は書き込めない扱いにしない")
+    if os.geteuid() == 0:
+        mnt = base / "h_ro_mount"
+        mnt.mkdir()
+        if os.system(f"mount -t tmpfs tmpfs '{mnt}' 2>/dev/null") == 0:
+            try:
+                (mnt / "a.txt").write_text("a")
+                (mnt / "a.txt").chmod(0o444)
+                os.system(f"mount -o remount,ro '{mnt}'")
+                check(main.source_is_read_only(mnt / "a.txt"), "本物の読み取り専用マウントを見分ける（root のときだけ）")
+                dst = base / "h_dst_mount"
+                dst.mkdir()
+                worker = main.CopyWorker(mnt / "a.txt", dst, True, writable_from_readonly=True)
+                worker.run()
+                check(worker.outcome == "success" and mode_of(dst / "a.txt") == "0o644",
+                      "読み取り専用マウントからのコピーで書き込めるようになる（root のときだけ）")
+            finally:
+                os.system(f"umount '{mnt}'")
+    unlock(base / "h_src")
+
+
+def test_rescue(base):
+    print("\n--- I. 救出モード ---")
+    src = base / "i_src" / "デジカメ２"
+    (src / "京都" / "320CANON").mkdir(parents=True)
+    (src / "九州" / "329CANON").mkdir(parents=True)
+    for d, names in (("京都/320CANON", ("IMG_1.JPG", "IMG_2_bad.JPG", "IMG_3.JPG")),
+                     ("九州/329CANON", ("IMG_4.JPG", "IMG_5_bad.JPG"))):
+        for n in names:
+            (src / d / n).write_bytes(os.urandom(300_000))
+    real_stream = main.CopyWorker._copy_stream
+
+    def flaky(code):
+        def stream(self, src_path, dst_path):
+            real_stream(self, src_path, dst_path)       # 途中まで（ここでは全部）書いてから
+            if "bad" in str(src_path):
+                raise OSError(code, os.strerror(code))  # 読み取りエラーになった
+        return stream
+
+    def go(label, rescue=True, code=errno.EIO, **kw):
+        dst = base / f"i_dst_{label}"
+        dst.mkdir()
+        with patch.object(main.CopyWorker, "_copy_stream", flaky(code)):
+            worker = main.CopyWorker(src if "source" not in kw else kw.pop("source"),
+                                     dst, True, rescue=rescue, **kw)
+            done, failed = [], []
+            worker.completed.connect(done.append)
+            worker.failed.connect(failed.append)
+            worker.run()
+        return worker, dst, done, failed
+
+    worker, dst, done, failed = go("on")
+    out = dst / src.name
+    check(worker.outcome == "success" and not failed, "救出モード: 読めないファイルがあっても最後まで進む")
+    check(sorted(p.name for p in out.rglob("*.JPG")) == ["IMG_1.JPG", "IMG_3.JPG", "IMG_4.JPG"],
+          "読めたファイルだけが公開され、途中まで書いたファイルは残らない")
+    same = all((out / p.relative_to(src)).read_bytes() == p.read_bytes()
+               for p in src.rglob("*.JPG") if "bad" not in p.name)
+    check(same, "読めたファイルの中身は一致する（検証済み）")
+    check(len(worker.unreadable_items) == 2 and worker.copied_files == 3,
+          f"読めなかったファイルを数える（{len(worker.unreadable_items)} 件）")
+    check(done and "読めなかったため" in done[0] and "IMG_2_bad.JPG" in done[0],
+          "完了メッセージに読めなかったファイルの一覧を出す")
+    result, _, details = last_history()
+    check(result == main.RESULT_SUCCESS_WITH_SKIPS and "IMG_5_bad.JPG" in details,
+          "履歴は「成功（スキップあり）」で、詳細に一覧を残す")
+    check(not [p for p in dst.iterdir() if p.name.startswith(main.STAGING_PREFIX)], "一時領域は残らない")
+
+    worker, dst, done, failed = go("off", rescue=False)
+    check(worker.outcome == "error" and list(dst.iterdir()) == [],
+          "救出モードがオフなら、これまでどおり止めて何も公開しない")
+    check(failed and "救出モード" in failed[0], "エラーの案内で救出モードを知らせる")
+
+    if hasattr(errno, "ENOMEDIUM"):
+        worker, dst, done, failed = go("nomedium", code=errno.ENOMEDIUM)
+        check(worker.outcome == "error", "ディスクが取り出されたときは、救出モードでも止める")
+    worker, dst, done, failed = go("nospc", code=errno.ENOSPC)
+    check(worker.outcome == "error", "容量不足など、読み取り以外のエラーでは止める")
+
+    photo = main.FileFilter(main.FILE_TYPE_GROUPS["写真"], "写真")
+    worker, dst, done, failed = go("flat", file_filter=photo, layout=main.LAYOUT_FLAT)
+    check(worker.outcome == "success" and sorted(p.name for p in dst.iterdir())
+          == ["IMG_1.JPG", "IMG_3.JPG", "IMG_4.JPG"],
+          "1つのフォルダーにまとめるときも、読めたファイルだけを集める")
+
+    mover = main.CopyWorker(src, base, True, move=True, rescue=True)
+    check(mover.rescue is False, "移動では救出モードを使わない")
+
+
 def test_gui(base):
     print("\n--- G. 画面 ---")
     import PySide6
@@ -317,6 +478,12 @@ def test_gui(base):
               "履歴画面: ふだんは新しい500件と全体の件数を示す")
         dialog.limit_combo.setCurrentIndex(dialog.limit_combo.count() - 1)
         check(dialog.table.rowCount() == main.count_history(), "履歴画面: 「すべて」で全件を表示する")
+        check(window.writable_check.isChecked(), "「書き換えられるようにする」は最初からオン")
+        check(not window.rescue_check.isChecked() and window.rescue_check.isEnabled(),
+              "救出モードは最初はオフで、選べる")
+        window.move_check.setChecked(True)
+        check(not window.rescue_check.isEnabled(), "移動を選ぶと救出モードは選べない")
+        window.move_check.setChecked(False)
     finally:
         main.CopyWorker.PROGRESS_INTERVAL = interval
         for key, value in saved.items():
@@ -339,6 +506,8 @@ def main_test():
         test_read_error(base)
         test_history(base)
         test_scan_stop(base)
+        test_writable_from_readonly(base)
+        test_rescue(base)
         test_gui(base)
     finally:
         shutil.rmtree(base, ignore_errors=True)

@@ -5,6 +5,7 @@ import ctypes
 import errno
 import fcntl
 import hashlib
+import json
 import os
 import shlex
 import shutil
@@ -27,7 +28,7 @@ from PySide6.QtWidgets import (
     QRadioButton,
 )
 
-APP_VERSION = "0.10.0"
+APP_VERSION = "0.11.0"
 CHUNK_SIZE = 4 *  1024 * 1024
 DATA_DIR = Path.home() / ".local" / "share" / "ultracopy"
 DB_PATH = DATA_DIR / "history.sqlite3"
@@ -92,6 +93,7 @@ RESULT_NO_MATCH = "該当なし"
 CONFLICT_STOP = "stop"      # コピーせずにエラーとして止める（既定）
 CONFLICT_RENAME = "rename"  # 「名前 (2)」のように番号を付けてコピーする
 CONFLICT_SKIP = "skip"      # その項目はコピーしない
+CONFLICT_OVERWRITE = "overwrite"  # 上書きする（ファイルは置き換え、フォルダーは統合して中の同名を上書き）
 
 
 def numbered_name(name: str, number: int) -> str:
@@ -464,15 +466,26 @@ def init_history_db() -> None:
                 details TEXT NOT NULL
             )
         """)
+        # 救出モードで読めなかったファイル（あとで再挑戦するため）
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS unreadable_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                history_id INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                dest_parent TEXT NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0
+            )
+        """)
 
 
 def record_history(source: Path, destination: Path, result: str,
                    bytes_copied: int, elapsed: float,
-                   verification: str, details: str) -> None:
+                   verification: str, details: str, unreadable=None):
+    """履歴を1件書く。unreadable: [(コピー元のファイル, 本来のコピー先フォルダー), ...]"""
     try:
         init_history_db()
         with sqlite3.connect(DB_PATH) as db:
-            db.execute(
+            cursor = db.execute(
                 """INSERT INTO copy_history
                    (started_at, source, destination, result, bytes_copied,
                     elapsed_seconds, verification, details)
@@ -480,8 +493,40 @@ def record_history(source: Path, destination: Path, result: str,
                 (str(source), str(destination), result, bytes_copied,
                  elapsed, verification, details),
             )
+            history_id = cursor.lastrowid
+            if unreadable:
+                db.executemany(
+                    "INSERT INTO unreadable_files (history_id, source, dest_parent) VALUES (?,?,?)",
+                    [(history_id, str(src), str(parent)) for src, parent in unreadable])
+            return history_id
     except Exception:
         # History failure must not turn a successful copy into a failed copy.
+        return None
+
+
+def load_unreadable(history_id=None) -> list[tuple]:
+    """まだ再挑戦で救えていない「読めなかったファイル」: [(id, history_id, source, dest_parent), ...]"""
+    if not DB_PATH.exists():
+        return []
+    try:
+        init_history_db()
+        with sqlite3.connect(DB_PATH) as db:
+            sql = "SELECT id, history_id, source, dest_parent FROM unreadable_files WHERE resolved = 0"
+            args = ()
+            if history_id is not None:
+                sql += " AND history_id = ?"
+                args = (history_id,)
+            return db.execute(sql + " ORDER BY id", args).fetchall()
+    except sqlite3.Error:
+        return []
+
+
+def mark_unreadable_resolved(row_ids) -> None:
+    try:
+        with sqlite3.connect(DB_PATH) as db:
+            db.executemany("UPDATE unreadable_files SET resolved = 1 WHERE id = ?",
+                           [(i,) for i in row_ids])
+    except sqlite3.Error:
         pass
 
 
@@ -594,9 +639,61 @@ def read_failure_advice(code) -> str:
     return ("\n\n【考えられる原因】コピー元のディスク（CD/DVD・USBメモリなど）が"
             "劣化しているか、汚れや傷で読み取れない部分があるかもしれません。\n"
             "・ディスクの汚れを拭く、別のドライブやUSB差込口で試す、と読めることがあります。\n"
+            "・UltraCopy の「救出モード」をオンにすると、読めないファイルだけ飛ばして、"
+            "読める分をコピーできます。\n"
             "・ddrescue などの専用の道具で、読める所だけ取り出す方法があります"
             "（Ubuntu では「sudo apt install gddrescue」で入ります）。\n"
             "・まれに、コピー先のディスクの故障でも同じエラーになります。")
+
+
+def source_is_read_only(path: Path) -> bool:
+    """コピー元が書き込めない場所（CD/DVD、読み取り専用でつないだディスクなど）にあるか。"""
+    try:
+        return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+    except (OSError, AttributeError):
+        return False
+
+
+CONFLICT_LABELS = {CONFLICT_OVERWRITE: "上書き", CONFLICT_RENAME: "名前を変えてコピー",
+                   CONFLICT_SKIP: "コピーしない"}
+
+
+def describe_item_for_conflict(path: Path) -> str:
+    """同名の確認で見せる「種類・大きさ・更新日時」。"""
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return "不明"
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))
+    if stat.S_ISDIR(st.st_mode):
+        count, total, _ = scan_source_detail(path)
+        return f"フォルダー（{count:,} 件・{total:,} バイト）、更新 {when}"
+    if stat.S_ISLNK(st.st_mode):
+        return f"シンボリックリンク、更新 {when}"
+    return f"{st.st_size:,} バイト、更新 {when}"
+
+
+def settings_path() -> Path:
+    return DATA_DIR / "settings.json"
+
+
+def load_settings_file() -> dict:
+    try:
+        data = json.loads(settings_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings_file(data: dict) -> None:
+    """設定を保存する（書きかけで壊れないよう、別名に書いてから置き換える）。"""
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = settings_path().with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, settings_path())
+    except OSError:
+        pass
 
 
 def check_free_space(destination_parent: Path, required: int) -> None:
@@ -1055,9 +1152,18 @@ class CopyWorker(QThread):
     def __init__(self, source: Path, destination_parent: Path, verify: bool,
                  conflict: str = CONFLICT_STOP, move: bool = False,
                  file_filter: "FileFilter | None" = None,
-                 layout: str = LAYOUT_KEEP, remove_empty_dirs: bool = False):
+                 layout: str = LAYOUT_KEEP, remove_empty_dirs: bool = False,
+                 writable_from_readonly: bool = False, rescue: bool = False):
         super().__init__()
         self.source = source
+        # 救出モード: 読み取りエラー（EIO）のファイルを飛ばして、読める分だけコピーする。
+        # 移動では使わない（読めなかったファイルを元から消さないことを単純に保つため）。
+        self.rescue = rescue and not move
+        self.unreadable_items: list[tuple[str, str]] = []
+        # 書き込めない場所（CD/DVD など）からのコピーでは、コピー先の
+        # ファイル・フォルダーに所有者の書き込み権限を付ける（鍵付きにしない）
+        self.writable_from_readonly = writable_from_readonly
+        self.add_owner_write = False
         self.destination_parent = destination_parent
         self.verify = verify
         # 同名の項目があるときの扱い（CONFLICT_STOP / RENAME / SKIP）
@@ -1084,6 +1190,9 @@ class CopyWorker(QThread):
         self.removed_empty_dirs = 0    # 削除した空のサブフォルダーの数
         self.no_match = False
         self.skip_sizes = None         # 同名スキップ: (既存の大きさ, コピー元の大きさ)
+        self._overwrite = False        # 同名の項目を上書き（統合）する
+        self.overwritten = 0           # 上書きしたファイルの数
+        self.merge_renamed = 0         # 統合で、種類が違うため名前を変えた数
         self._flat_names = []          # まとめるとき: (一時領域での名前, 元の名前)
         self.flat_renamed = 0          # まとめるとき: 名前を変えて公開した数
         self._cancel = False
@@ -1332,7 +1441,35 @@ class CopyWorker(QThread):
             self._copy_buffer = bytearray(CHUNK_SIZE)
         return self._copy_buffer
 
-    def _copy_file(self, src: Path, dst: Path):
+    def _copy_file(self, src: Path, dst: Path) -> bool:
+        """1つのファイルをコピーする。救出モードで読めずに飛ばしたときは False を返す。"""
+        if not self.rescue:
+            self._copy_file_inner(src, dst)
+            return True
+        done_before = self.done_bytes
+        try:
+            self._copy_file_inner(src, dst)
+            return True
+        except OSError as exc:
+            if read_failure_errno(exc) != errno.EIO:
+                raise
+            code = exc.errno if isinstance(exc, OSError) and exc.errno else errno.EIO
+        # 途中まで書いたコピー先は消す（一時領域の中なので、ほかに影響しない）
+        try:
+            os.unlink(dst)
+        except FileNotFoundError:
+            pass
+        try:
+            size = os.stat(src, follow_symlinks=False).st_size
+        except OSError:
+            size = 0
+        self.done_bytes = max(self.done_bytes, done_before + size)
+        self.unreadable_items.append((str(src), f"読み取りエラー（Errno {code}）"))
+        self.log.emit(f"救出モード: 読めないため飛ばしました: {src}")
+        self._emit_progress(src)
+        return False
+
+    def _copy_file_inner(self, src: Path, dst: Path):
         self.current_stage = "ファイル処理"
         self.current_item = str(src)
         self._checkpoint()
@@ -1441,6 +1578,8 @@ class CopyWorker(QThread):
         self._check_source_identity(src)
         shutil.copystat(src, dst, follow_symlinks=False)
         self._check_source_identity(src)
+        if self.add_owner_write:
+            self._add_owner_write(dst)
 
         # 中身と日時・権限をまとめてディスクに確定させる。
         self.current_stage = "書き込み確定"
@@ -1582,6 +1721,8 @@ class CopyWorker(QThread):
 
                 # このフォルダーの中身をすべてコピーし終えた
                 metadata = DirectoryMetadata(src_fd)
+                if self.add_owner_write:
+                    metadata.mode |= stat.S_IWUSR
                 self._dir_metadata[frame["dst_id"]] = metadata
                 stack.pop()
                 if not stack:
@@ -1651,7 +1792,8 @@ class CopyWorker(QThread):
                         used.add(staged_name)
                         self._flat_names.append((staged_name, name))
                         child_dst = AnchoredPath.at(f"{flat_dir}/{staged_name}", flat_fd)
-                        self._copy_file(child_src, child_dst)
+                        if not self._copy_file(child_src, child_dst):
+                            self._flat_names.pop()
                         continue
                     if kind != "dir":
                         continue
@@ -1727,6 +1869,106 @@ class CopyWorker(QThread):
             if candidate != original:
                 self.flat_renamed += 1
                 self.log.emit(f"同じ名前があるため、名前を変えました: {original} → {candidate}")
+
+    # ---- 上書き・統合 ----------------------------------------------------
+
+    def _publish_overwrite(self, staged_target, target, staged_dir_fd, target_dir_fd, root_dir_fd):
+        """同名の項目を上書きして公開する。
+
+        ファイルどうしは rename で置き換える（途中の状態が見えない、一瞬の置き換え）。
+        フォルダーどうしは統合する: ないものは上書きせずに置き、同名のファイルは置き換える。
+        種類が違う（ファイルとフォルダー）ときは上書きできないので、名前を変えて置く。
+        """
+        self.current_stage = "公開（上書き）"
+        name = target.name
+        src_is_dir = root_dir_fd is not None
+        try:
+            existing = os.stat(name, dir_fd=target_dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and src_is_dir and stat.S_ISDIR(existing.st_mode):
+            dst_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=target_dir_fd)
+            try:
+                self._merge_tree(root_dir_fd, dst_fd, target)
+            finally:
+                os.close(dst_fd)
+            self.log.emit(f"フォルダーを統合しました（上書きしたファイル {self.overwritten:,} 件）: {target}")
+            return
+        if existing is not None and not src_is_dir and not stat.S_ISDIR(existing.st_mode):
+            os.rename(staged_target.name, name, src_dir_fd=staged_dir_fd, dst_dir_fd=target_dir_fd)
+            self.overwritten += 1
+            self.log.emit(f"上書きしました: {target}")
+            return
+        if existing is not None:
+            target = self._free_target_name(lambda n: self._exists_at(target_dir_fd, n))
+            self.log.emit(f"ファイルとフォルダーで種類が違うため上書きできません。"
+                          f"名前を変えてコピーします: {target.name}")
+            self.target = target
+        publish_without_overwrite(staged_target, target, staged_dir_fd, target_dir_fd, self.log.emit)
+        if src_is_dir:
+            root_metadata = self._root_directory_metadata(staged_target)
+            if root_metadata is not None:
+                root_metadata.apply_to_fd(root_dir_fd)
+
+    def _merge_tree(self, src_root_fd: int, dst_root_fd: int, dst_root: Path) -> None:
+        """一時領域のフォルダー（src）の中身を、既存のフォルダー（dst）へ統合する。
+
+        深い階層でもファイル記述子を使いすぎないよう、フォルダーは1つずつ開いて閉じる。
+        """
+        pending = [()]
+        while pending:
+            parts = pending.pop()
+            src_fd = self._open_relative(src_root_fd, parts)
+            try:
+                dst_fd = self._open_relative(dst_root_fd, parts)
+            except OSError:
+                os.close(src_fd)
+                raise
+            dst_dir = dst_root.joinpath(*parts)
+            try:
+                for name in sorted(os.listdir(src_fd)):
+                    self._checkpoint()
+                    self.current_item = str(dst_dir / name)
+                    s = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+                    try:
+                        d = os.stat(name, dir_fd=dst_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        d = None
+                    if d is None:
+                        publish_without_overwrite(Path(name), dst_dir / name, src_fd, dst_fd, self.log.emit)
+                    elif stat.S_ISDIR(s.st_mode) and stat.S_ISDIR(d.st_mode):
+                        pending.append(parts + (name,))
+                    elif not stat.S_ISDIR(s.st_mode) and not stat.S_ISDIR(d.st_mode):
+                        os.rename(name, name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+                        self.overwritten += 1
+                    else:
+                        for number in range(2, 10000):
+                            new_name = numbered_name(name, number)
+                            if not self._exists_at(dst_fd, new_name):
+                                break
+                        os.rename(name, new_name, src_dir_fd=src_fd, dst_dir_fd=src_fd)
+                        publish_without_overwrite(Path(new_name), dst_dir / new_name,
+                                                  src_fd, dst_fd, self.log.emit)
+                        self.merge_renamed += 1
+                        self.log.emit(f"種類が違うため名前を変えて置きました: {dst_dir / new_name}")
+                self._fsync(dst_fd, str(dst_dir))
+            finally:
+                os.close(src_fd)
+                os.close(dst_fd)
+
+    @staticmethod
+    def _open_relative(root_fd: int, parts) -> int:
+        """root_fd から parts を1段ずつ（シンボリックリンクを辿らずに）開く。"""
+        fd = os.dup(root_fd)
+        try:
+            for part in parts:
+                child = os.open(part, _DIR_OPEN_FLAGS, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
 
     # ---- 同名の項目があるとき ------------------------------------------
 
@@ -2103,12 +2345,25 @@ class CopyWorker(QThread):
 
     def _skipped_note(self) -> str:
         """中止・エラー時の履歴に添える、それまでにスキップした項目の一覧。"""
-        if not self.skipped_items:
-            return ""
-        return (
-            f"\n\n停止までにスキップした特殊ファイル（{len(self.skipped_items):,} 件）:\n"
-            f"{format_skipped(self.skipped_items, SKIP_HISTORY_LIMIT)}"
-        )
+        note = ""
+        if self.skipped_items:
+            note += (
+                f"\n\n停止までにスキップした特殊ファイル（{len(self.skipped_items):,} 件）:\n"
+                f"{format_skipped(self.skipped_items, SKIP_HISTORY_LIMIT)}"
+            )
+        if self.unreadable_items:
+            note += (
+                f"\n\n停止までに読めなかったファイル（{len(self.unreadable_items):,} 件）:\n"
+                f"{format_skipped(self.unreadable_items, SKIP_HISTORY_LIMIT)}"
+            )
+        return note
+
+    @staticmethod
+    def _add_owner_write(dst) -> None:
+        """コピーしたファイルを、自分で書き換え・削除できるようにする（u+w だけ）。"""
+        mode = stat.S_IMODE(os.stat(dst, follow_symlinks=False).st_mode)
+        if not mode & stat.S_IWUSR:
+            os.chmod(dst, mode | stat.S_IWUSR)
 
     def _write_history(self, result: str, target: Path, details: str,
                        elapsed=None):
@@ -2117,9 +2372,28 @@ class CopyWorker(QThread):
         if elapsed is None:
             elapsed = (max(time.monotonic() - self.started_at, 0.0)
                        if self.started_at else 0.0)
+        unreadable = None
+        if result in (RESULT_SUCCESS_WITH_SKIPS,) and self.unreadable_items:
+            unreadable = self._unreadable_destinations(target)
         record_history(self.source, target, result, self.done_bytes,
-                       elapsed, self._verification_result, details)
+                       elapsed, self._verification_result, details, unreadable)
         self._history_written = True
+
+    def _unreadable_destinations(self, target: Path):
+        """読めなかったファイルごとに、本来コピーされるはずだったフォルダーを返す。"""
+        rows = []
+        flat = self.layout == LAYOUT_FLAT and self.file_filter is not None
+        for path, _ in self.unreadable_items:
+            src = Path(path)
+            if flat:
+                rows.append((src, self.destination_parent))
+                continue
+            try:
+                rel = src.parent.relative_to(self.source)
+            except ValueError:
+                continue
+            rows.append((src, target / rel))
+        return rows
 
     def run(self):
         target = self.destination_parent / self.source.name
@@ -2155,11 +2429,27 @@ class CopyWorker(QThread):
                     target = self._free_target_name(lambda n: os.path.lexists(
                         self.destination_parent / n))
                     self.log.emit(f"同名の項目があるため、名前を変えてコピーします: {target.name}")
+                elif self.conflict == CONFLICT_OVERWRITE:
+                    if target.exists() and os.path.samefile(target, self.source):
+                        raise ValueError(
+                            f"コピー元とコピー先が同じ場所のため、上書きできません: {target}")
+                    self._overwrite = True
+                    self.log.emit(
+                        "同名の項目があるため、上書きします"
+                        + ("（フォルダーは統合し、中の同名ファイルを上書き）" if target.is_dir() else "")
+                        + f": {target}")
                 elif self.conflict == CONFLICT_SKIP:
                     raise SkipItem(target)
                 else:
                     raise FileExistsError(f"コピー先に同名の項目があります。上書きしません: {target}")
             self.target = target
+            if self.rescue and not stat.S_ISDIR(source_lstat.st_mode):
+                # 1つのファイルだけのコピーでは、読めなければそのままエラーにする
+                self.rescue = False
+            if self.writable_from_readonly and source_is_read_only(self.source):
+                self.add_owner_write = True
+                self.log.emit("コピー元は書き込めない場所（CD/DVD など）にあるため、"
+                              "コピー先は自分で書き換えられるようにします（読み取り専用を外す）。")
 
             _, self.total_bytes, required_space = scan_source_detail(
                 self.source, self.file_filter.matches if self.file_filter else None)
@@ -2277,6 +2567,9 @@ class CopyWorker(QThread):
 
             if flat:
                 self._publish_flat(staged_target, flat_fd, staging_fd)
+            elif self._overwrite:
+                self._publish_overwrite(staged_target, target, staging_dir_fd, staging_fd, root_dir_fd)
+                target = self.target
             else:
                 while True:
                     try:
@@ -2388,6 +2681,10 @@ class CopyWorker(QThread):
                     f"\n対象の種類: {self.file_filter.describe()}"
                     f"\nファイル数: {self.copied_files:,} 件"
                 )
+            if self._overwrite:
+                summary += f"\n上書きしたファイル: {self.overwritten:,} 件"
+                if self.merge_renamed:
+                    summary += f"（種類が違うため名前を変えて置いたもの {self.merge_renamed:,} 件）"
             if flat:
                 summary += f"\nまとめた場所: {self.destination_parent}"
                 if self.flat_renamed:
@@ -2397,6 +2694,32 @@ class CopyWorker(QThread):
             self.outcome = "success"
             if self.move:
                 self._finish_move(target, summary)
+            elif self.unreadable_items:
+                count = len(self.unreadable_items)
+                special = (f"\n\n■ スキップした特殊ファイル（{len(self.skipped_items):,} 件）\n"
+                           f"{format_skipped(self.skipped_items, SKIP_MESSAGE_LIMIT)}"
+                           if self.skipped_items else "")
+                self.log.emit(f"注意: 読めなかったため、コピーできなかったファイルが {count:,} 件あります。")
+                self._write_history(
+                    RESULT_SUCCESS_WITH_SKIPS, target,
+                    f"救出モードでコピー（読めたファイル {self.copied_files:,} 件・"
+                    f"読めなかったファイル {count:,} 件）\n"
+                    f"読めなかったファイル:\n"
+                    f"{format_skipped(self.unreadable_items, SKIP_HISTORY_LIMIT)}"
+                    + (f"\nスキップした特殊ファイル:\n"
+                       f"{format_skipped(self.skipped_items, SKIP_HISTORY_LIMIT)}"
+                       if self.skipped_items else ""),
+                )
+                self.completed.emit(
+                    f"救出モードで、読めた分だけコピーしました。\n{target}\n\n"
+                    f"{summary}\n読めたファイル: {self.copied_files:,} 件\n\n"
+                    f"■ 読めなかったため、コピーできなかったファイル（{count:,} 件）\n"
+                    f"{format_skipped(self.unreadable_items, SKIP_MESSAGE_LIMIT)}"
+                    f"{special}\n\n"
+                    f"読めなかったファイルは、ディスクを拭く・別のドライブで試す、などの後に、"
+                    f"「コピー履歴を表示」→「読めなかったファイルを再挑戦」で、"
+                    f"その分だけもう一度コピーできます。"
+                )
             elif self.skipped_items:
                 count = len(self.skipped_items)
                 self.log.emit(f"注意: コピーしなかった特殊ファイルが {count:,} 件あります。")
@@ -2415,7 +2738,10 @@ class CopyWorker(QThread):
                     f"一覧はコピー履歴の詳細でも確認できます。"
                 )
             else:
-                self._write_history(RESULT_SUCCESS, target, "コピー完了")
+                self._write_history(
+                    RESULT_SUCCESS, target,
+                    "コピー完了" + (f"（上書きしたファイル {self.overwritten:,} 件）"
+                                   if self._overwrite else ""))
                 self.completed.emit(
                     f"コピーが完了しました。\n{target}\n\n{summary}"
                 )
@@ -2574,6 +2900,278 @@ class QueueSizeScanner(QThread):
             self.item_sized.emit(index, total)
 
 
+def compare_trees(source: Path, backup: Path, use_hash: bool = False,
+                  should_stop=None, on_progress=None) -> dict:
+    """コピー元（source）とバックアップ（backup）を見比べる。
+
+    返す dict:
+      missing   … バックアップにないファイル（コピー元のパス, 本来のコピー先フォルダー）
+      size_diff … 大きさが違う（相対パス, コピー元の大きさ, バックアップの大きさ）
+      content_diff … 大きさは同じだが中身が違う（use_hash のときだけ）
+      kind_diff … ファイルとフォルダーで種類が違う（相対パス）
+      unreadable … コピー元が読めない（相対パス, 理由）
+      extra     … バックアップにだけあるファイル（相対パス）
+      same, files … 一致した数、調べたファイルの数
+    """
+    result = {"missing": [], "size_diff": [], "content_diff": [], "kind_diff": [],
+              "unreadable": [], "extra": [], "same": 0, "files": 0, "use_hash": use_hash}
+
+    def stop():
+        if should_stop is not None and should_stop():
+            raise ScanStopped()
+
+    def digest(path: Path) -> str:
+        h = hashlib.sha256()
+        with open(path, "rb", buffering=0) as stream:
+            while True:
+                stop()
+                block = stream.read(CHUNK_SIZE)
+                if not block:
+                    return h.hexdigest()
+                h.update(block)
+
+    def on_error(exc):
+        rel = os.path.relpath(getattr(exc, "filename", "") or str(source), source)
+        result["unreadable"].append((rel, f"フォルダーを読めません（{exc.strerror or exc}）"))
+
+    for dirpath, dirnames, filenames in os.walk(source, onerror=on_error):
+        stop()
+        dirnames.sort()
+        base = Path(dirpath)
+        rel_dir = base.relative_to(source)
+        for name in sorted(filenames):
+            stop()
+            src = base / name
+            rel = rel_dir / name
+            dst = backup / rel
+            try:
+                s = os.stat(src, follow_symlinks=False)
+            except OSError as exc:
+                result["unreadable"].append((str(rel), f"{exc.strerror or exc}"))
+                continue
+            if not stat.S_ISREG(s.st_mode):
+                continue  # シンボリックリンク・特殊ファイルは比べない
+            result["files"] += 1
+            if on_progress is not None:
+                on_progress(result["files"], str(rel))
+            try:
+                d = os.stat(dst, follow_symlinks=False)
+            except FileNotFoundError:
+                result["missing"].append((src, dst.parent))
+                continue
+            except NotADirectoryError:
+                result["kind_diff"].append(str(rel))
+                continue
+            if not stat.S_ISREG(d.st_mode):
+                result["kind_diff"].append(str(rel))
+                continue
+            if s.st_size != d.st_size:
+                result["size_diff"].append((str(rel), s.st_size, d.st_size))
+                continue
+            if use_hash:
+                try:
+                    source_digest = digest(src)
+                except OSError as exc:
+                    result["unreadable"].append((str(rel), f"{exc.strerror or exc}"))
+                    continue
+                if source_digest != digest(dst):
+                    result["content_diff"].append(str(rel))
+                    continue
+            result["same"] += 1
+
+    # バックアップにだけあるファイル
+    if backup.is_dir():
+        for dirpath, dirnames, filenames in os.walk(backup):
+            stop()
+            dirnames.sort()
+            rel_dir = Path(dirpath).relative_to(backup)
+            for name in sorted(filenames):
+                if not os.path.lexists(source / rel_dir / name):
+                    result["extra"].append(str(rel_dir / name))
+    return result
+
+
+def format_compare_report(result: dict, source: Path, backup: Path, limit: int = 200) -> str:
+    def section(title, items, fmt):
+        if not items:
+            return ""
+        lines = [fmt(item) for item in items[:limit]]
+        if len(items) > limit:
+            lines.append(f"・ほか {len(items) - limit:,} 件")
+        return f"\n■ {title}（{len(items):,} 件）\n" + "\n".join(lines) + "\n"
+
+    problems = (len(result["missing"]) + len(result["size_diff"]) + len(result["content_diff"])
+                + len(result["kind_diff"]) + len(result["unreadable"]))
+    head = (f"コピー元: {source}\nバックアップ: {backup}\n"
+            f"調べたファイル: {result['files']:,} 件 / 一致: {result['same']:,} 件"
+            f"（{'大きさと中身（SHA-256）' if result['use_hash'] else '大きさ'}で比較）\n")
+    if problems == 0:
+        head += "\nすべてそろっています。" + ("" if result["use_hash"] else
+                                             "（中身まで確かめるには「中身も比べる」をオンにしてください）")
+        head += "\n"
+    else:
+        head += f"\n気になる点が {problems:,} 件あります。\n"
+    return (head
+            + section("バックアップにないファイル", result["missing"],
+                      lambda m: f"・{Path(m[0]).relative_to(source)}")
+            + section("大きさが違うファイル（途中までのコピーかもしれません）", result["size_diff"],
+                      lambda m: f"・{m[0]}（コピー元 {m[1]:,} バイト／バックアップ {m[2]:,} バイト）")
+            + section("中身が違うファイル", result["content_diff"], lambda m: f"・{m}")
+            + section("ファイルとフォルダーで種類が違うもの", result["kind_diff"], lambda m: f"・{m}")
+            + section("コピー元が読めないもの", result["unreadable"], lambda m: f"・{m[0]}（{m[1]}）")
+            + section("バックアップにだけあるファイル（参考）", result["extra"], lambda m: f"・{m}"))
+
+
+class CompareWorker(QThread):
+    progress = Signal(int, str)
+    done = Signal(object)
+
+    def __init__(self, source: Path, backup: Path, use_hash: bool):
+        super().__init__()
+        self.source, self.backup, self.use_hash = source, backup, use_hash
+        self._stop = False
+        self.result = None
+        self.error = None
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        try:
+            self.result = compare_trees(self.source, self.backup, self.use_hash,
+                                        lambda: self._stop, self.progress.emit)
+        except ScanStopped:
+            self.error = "中止しました。"
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+        self.done.emit(self.result)
+
+
+class CompareDialog(QDialog):
+    """バックアップ照合: コピー元とバックアップを見比べ、足りない分をコピーできる。"""
+
+    def __init__(self, parent=None, source: str = "", backup: str = ""):
+        super().__init__(parent)
+        self.setWindowTitle("バックアップ照合 - UltraCopy")
+        self.resize(820, 600)
+        self.worker = None
+        self.result = None
+        self.copy_pairs = None
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            "コピー元（CD/DVD など）と、そのバックアップ（コピー先のフォルダー）を見比べて、"
+            "足りないファイルや大きさが違うファイルを探します。"))
+        grid = QGridLayout()
+        self.source_edit = QLineEdit(source)
+        self.backup_edit = QLineEdit(backup)
+        for row, (label, edit) in enumerate((("コピー元", self.source_edit),
+                                             ("バックアップ", self.backup_edit))):
+            grid.addWidget(QLabel(label), row, 0)
+            grid.addWidget(edit, row, 1)
+            browse = QPushButton("選ぶ…")
+            browse.clicked.connect(lambda _=False, e=edit: self.browse(e))
+            grid.addWidget(browse, row, 2)
+        layout.addLayout(grid)
+        self.hash_check = QCheckBox("中身も比べる（SHA-256。両方を全部読むので時間がかかります）")
+        layout.addWidget(self.hash_check)
+        buttons = QHBoxLayout()
+        self.start_button = QPushButton("照合を始める")
+        self.start_button.clicked.connect(self.start)
+        self.stop_button = QPushButton("中止")
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop)
+        buttons.addWidget(self.start_button)
+        buttons.addWidget(self.stop_button)
+        buttons.addStretch()
+        layout.addLayout(buttons)
+        self.status = QLabel("")
+        layout.addWidget(self.status)
+        self.report = QTextEdit()
+        self.report.setReadOnly(True)
+        layout.addWidget(self.report, 1)
+        bottom = QHBoxLayout()
+        self.copy_button = QPushButton("足りないファイルをコピーする")
+        self.copy_button.setEnabled(False)
+        self.copy_button.setToolTip("バックアップにないファイルだけを、本来の場所へコピー（検証つき）します。")
+        self.copy_button.clicked.connect(self.copy_missing)
+        close_button = QPushButton("閉じる")
+        close_button.clicked.connect(self.reject)
+        bottom.addWidget(self.copy_button)
+        bottom.addStretch()
+        bottom.addWidget(close_button)
+        layout.addLayout(bottom)
+
+    def browse(self, edit):
+        chosen = QFileDialog.getExistingDirectory(self, "フォルダーを選ぶ", edit.text() or str(Path.home()))
+        if chosen:
+            edit.setText(chosen)
+
+    def start(self):
+        source = Path(self.source_edit.text().strip()).expanduser()
+        backup = Path(self.backup_edit.text().strip()).expanduser()
+        if not source.is_dir() or not backup.is_dir():
+            QMessageBox.warning(self, "フォルダーを選んでください",
+                                "コピー元とバックアップには、どちらも既存のフォルダーを選んでください。")
+            return
+        if source.resolve() == backup.resolve():
+            QMessageBox.warning(self, "同じフォルダーです", "コピー元とバックアップが同じフォルダーです。")
+            return
+        self.result = None
+        self.copy_button.setEnabled(False)
+        self.report.clear()
+        self.start_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
+        self.status.setText("照合中…")
+        self._paths = (source, backup)
+        self.worker = CompareWorker(source, backup, self.hash_check.isChecked())
+        self.worker.progress.connect(self.on_progress)
+        self.worker.done.connect(self.on_done)
+        self.worker.start()
+
+    def stop(self):
+        if self.worker is not None:
+            self.worker.stop()
+
+    def on_progress(self, count, current):
+        self.status.setText(f"照合中… {count:,} 件目: {current}")
+
+    def on_done(self, result):
+        worker = self.worker
+        if worker is not None:
+            worker.wait()
+        self.worker = None
+        self.start_button.setEnabled(True)
+        self.stop_button.setEnabled(False)
+        if worker is not None and worker.error:
+            self.status.setText(worker.error)
+            return
+        self.result = result
+        source, backup = self._paths
+        self.status.setText("照合が終わりました。")
+        self.report.setPlainText(format_compare_report(result, source, backup))
+        missing = len(result["missing"])
+        self.copy_button.setText(f"足りないファイルをコピーする（{missing:,} 件）")
+        self.copy_button.setEnabled(missing > 0)
+
+    def copy_missing(self):
+        if not self.result or not self.result["missing"]:
+            return
+        self.copy_pairs = list(self.result["missing"])
+        self.accept()
+
+    def closeEvent(self, event):
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.stop()
+            self.worker.wait()
+        event.accept()
+
+    def reject(self):
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.stop()
+            self.worker.wait()
+        super().reject()
+
+
 class HistoryDialog(QDialog):
     """Display saved copy history and the details of the selected record."""
 
@@ -2683,11 +3281,20 @@ class HistoryDialog(QDialog):
         close_button = QPushButton("閉じる")
         close_button.clicked.connect(self.accept)
         bottom = QHBoxLayout()
+        # 救出モードで読めなかったファイルを、あとで（別のドライブなどで）もう一度
+        self.retry_rows = None
+        self.retry_button = QPushButton("読めなかったファイルを再挑戦")
+        self.retry_button.setToolTip(
+            "救出モードで読めずに飛ばしたファイルだけを、本来のコピー先へもう一度コピーします。\n"
+            "履歴を選ぶと、その履歴の分だけを再挑戦します。")
+        self.retry_button.clicked.connect(self.request_retry)
+        bottom.addWidget(self.retry_button)
         bottom.addStretch()
         bottom.addWidget(close_button)
         layout.addLayout(bottom)
 
         self.load_records()
+        self.update_retry_button()
 
     @staticmethod
     def format_bytes(value):
@@ -2866,6 +3473,7 @@ class HistoryDialog(QDialog):
             return
 
         record = self.filtered_rows[current_row]
+        self.update_retry_button(record[0])
         self.detail.setPlainText(
             f"履歴ID: {record[0]}\n"
             f"日時: {record[1]}\n"
@@ -2877,6 +3485,24 @@ class HistoryDialog(QDialog):
             f"検証: {record[7]}\n"
             f"詳細:\n{record[8]}"
         )
+
+
+    def update_retry_button(self, history_id=None):
+        rows = load_unreadable(history_id) if history_id is not None else []
+        if rows:
+            self._retry_candidates = rows
+            self.retry_button.setText(f"この履歴の読めなかったファイルを再挑戦（{len(rows):,} 件）")
+        else:
+            self._retry_candidates = load_unreadable()
+            self.retry_button.setText(
+                f"読めなかったファイルを再挑戦（すべて {len(self._retry_candidates):,} 件）")
+        self.retry_button.setEnabled(bool(self._retry_candidates))
+
+    def request_retry(self):
+        if not self._retry_candidates:
+            return
+        self.retry_rows = list(self._retry_candidates)
+        self.accept()
 
 
 NAUTILUS_SCRIPTS_DIR = Path.home() / ".local" / "share" / "nautilus" / "scripts"
@@ -3054,6 +3680,18 @@ class MainWindow(QMainWindow):
         )
         self.move_check.toggled.connect(self.move_toggled)
         grid.addWidget(self.move_check, 4, 1, 1, 2)
+        self.writable_check = QCheckBox(
+            "CD/DVD など書き込めない場所からコピーするときは、コピー先を書き換えられるようにする（鍵付きにしない）"
+        )
+        self.writable_check.setChecked(True)
+        grid.addWidget(self.writable_check, 5, 1, 1, 2)
+        self.rescue_check = QCheckBox(
+            "救出モード: 読めないファイルは飛ばして、読める分だけコピーする（傷んだ CD/DVD 向け）"
+        )
+        self.rescue_check.setToolTip(
+            "読み取りエラー（Errno 5）のファイルだけを飛ばし、残りはふつうどおりコピー・検証します。\n"
+            "飛ばしたファイルは、完了メッセージとコピー履歴に一覧で出ます。移動では使えません。")
+        grid.addWidget(self.rescue_check, 6, 1, 1, 2)
         root.addWidget(paths)
 
         # ファイルの種類で絞り込む
@@ -3113,7 +3751,12 @@ class MainWindow(QMainWindow):
         self.right_click_btn.setMinimumHeight(34)
         self.right_click_btn.clicked.connect(self.toggle_right_click)
         self.update_right_click_button()
+        self.compare_btn = QPushButton("バックアップ照合")
+        self.compare_btn.setMinimumHeight(34)
+        self.compare_btn.setToolTip("コピー元とバックアップを見比べて、足りないファイルなどを探します。")
+        self.compare_btn.clicked.connect(self.show_compare)
         history_row.addWidget(self.history_btn)
+        history_row.addWidget(self.compare_btn)
         history_row.addWidget(self.right_click_btn)
         history_row.addStretch()
         root.addLayout(history_row)
@@ -3142,13 +3785,36 @@ class MainWindow(QMainWindow):
         self.log_view.setReadOnly(True)
         root.addWidget(self.log_view, 1)
         note = QLabel(
-            "安全機能: 同名の項目は上書きしません。コピー先の一時領域にコピーして SHA-256 で検証し、"
+            "安全機能: 同名の項目は、どうするか尋ねます（黙って上書きしません）。"
+            "コピー先の一時領域にコピーして SHA-256 で検証し、"
             "ディスクへの書き込みを確定してから公開します。中止・エラー時は一時領域を自動で片付けます。"
             "移動では、検証の後に変更されていない項目だけをコピー元から削除します。"
         )
         note.setWordWrap(True)
         note.setStyleSheet("color: #8a5a00;")
         root.addWidget(note)
+        self.load_settings()
+
+    # ---- 設定を覚える --------------------------------------------------
+    # 移動は、うっかり元を消さないよう、覚えずに毎回オフで始める。
+
+    def load_settings(self) -> None:
+        data = load_settings_file()
+        for key, box in (("verify", self.verify_check), ("writable_from_readonly", self.writable_check),
+                         ("rescue", self.rescue_check)):
+            if isinstance(data.get(key), bool):
+                box.setChecked(data[key])
+        destination = data.get("destination")
+        if isinstance(destination, str) and destination and Path(destination).is_dir():
+            self.dest_edit.setText(destination)
+
+    def save_settings(self) -> None:
+        save_settings_file({
+            "verify": self.verify_check.isChecked(),
+            "writable_from_readonly": self.writable_check.isChecked(),
+            "rescue": self.rescue_check.isChecked(),
+            "destination": self.dest_edit.text().strip(),
+        })
 
     # ---- コピー元の一覧 ----------------------------------------------
 
@@ -3220,6 +3886,10 @@ class MainWindow(QMainWindow):
         if checked:
             self.verify_check.setChecked(True)
         self.verify_check.setEnabled(not checked)
+        if hasattr(self, "rescue_check"):
+            if checked:
+                self.rescue_check.setChecked(False)
+            self.rescue_check.setEnabled(not checked)
         self.start_btn.setText("移動開始" if checked else "コピー開始")
         if hasattr(self, "remove_empty_check"):
             self.update_filter_controls()
@@ -3277,9 +3947,25 @@ class MainWindow(QMainWindow):
 
     # ---- 表示 ----------------------------------------------------------
 
+    def show_compare(self):
+        sources = self.source_paths()
+        source = str(sources[0]) if sources else ""
+        backup = ""
+        dest = self.dest_edit.text().strip()
+        if sources and dest:
+            candidate = Path(dest).expanduser() / sources[0].name
+            backup = str(candidate) if candidate.is_dir() else dest
+        dialog = CompareDialog(self, source, backup)
+        dialog.exec()
+        if dialog.copy_pairs:
+            rows = [(None, None, str(src), str(parent)) for src, parent in dialog.copy_pairs]
+            self.start_retry(rows, title="バックアップに足りないファイルのコピー")
+
     def show_history(self):
         dialog = HistoryDialog(self)
         dialog.exec()
+        if dialog.retry_rows:
+            self.start_retry(dialog.retry_rows)
 
     def append_log(self, message):
         self.log_view.append(message)
@@ -3362,29 +4048,105 @@ class MainWindow(QMainWindow):
                 problems.append(f"・確認できません: {source}（{exc}）")
         return problems
 
+    def start_retry(self, rows, title: str = "読めなかったファイルの再挑戦") -> None:
+        """救出モードで読めなかったファイルを、本来のコピー先へもう一度コピーする。"""
+        if self.worker is not None and self.worker.isRunning():
+            return
+        found = [(row_id, Path(src), Path(parent)) for row_id, _, src, parent in rows
+                 if os.path.lexists(src)]
+        missing_parent = []
+        for _, _, parent in found:
+            if not parent.is_dir():
+                # 絞り込みで空のフォルダーを作らなかった場合など。ここで作る。
+                try:
+                    parent.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    missing_parent.append(parent)
+        if not found:
+            QMessageBox.warning(
+                self, "コピー元が見つかりません",
+                f"コピーするファイル {len(rows):,} 件のコピー元が見つかりません。\n"
+                "ディスク（CD/DVD など）を入れて、ファイルアプリで開いてから、もう一度お試しください。\n"
+                "（ディスクの名前が前と同じなら、同じ場所に現れます）")
+            return
+        if missing_parent:
+            QMessageBox.warning(self, "コピー先のフォルダーがありません",
+                                "本来のコピー先のフォルダーが見つからないものがあります。\n"
+                                + "\n".join(f"・{p}" for p in missing_parent[:SKIP_MESSAGE_LIMIT]))
+            return
+        self._retry_rows = {str(src): row_id for row_id, src, _ in found if row_id is not None}
+        self._conflict_all = None
+        self._run_settings = {
+            "destination": found[0][2], "verify": self.verify_check.isChecked(),
+            "conflict": CONFLICT_STOP, "move": False, "file_filter": None,
+            "layout": LAYOUT_KEEP, "remove_empty_dirs": False,
+            "writable_from_readonly": self.writable_check.isChecked(), "rescue": False,
+        }
+        self.append_log(
+            f"──── {time.strftime('%Y-%m-%d %H:%M:%S')}  {title}"
+            f"（{len(found)} 件"
+            + (f"、コピー元が見つからない {len(rows) - len(found)} 件は除く" if len(found) < len(rows) else "")
+            + "） ────")
+        self._begin_queue([(src, parent) for _, src, parent in found])
+
+    def _decide_conflict(self, source: Path, settings) -> str | None:
+        """この項目のコピー先に同名があれば、扱いを決める（尋ねる）。中止なら None。"""
+        chosen = getattr(self, "_conflict_all", None)
+        destination = settings["destination"]
+        file_filter = settings["file_filter"]
+        flat = (file_filter and settings["layout"] == LAYOUT_FLAT
+                and source.is_dir() and not source.is_symlink())
+        target = destination / source.name
+        if flat or not os.path.lexists(target):
+            # 同名なし。コピー中に同名ができたときは、選んであればその扱いにする。
+            return chosen or settings["conflict"]
+        if chosen is not None:
+            return chosen
+        self._conflict_context = (source, target)
+        answer = self._ask_conflict_mode([source.name])
+        if isinstance(answer, tuple):
+            mode, apply_all = answer
+        else:
+            mode, apply_all = answer, True
+        if mode is not None and apply_all:
+            self._conflict_all = mode
+            self.append_log(f"同名の項目は、残りもすべて「{CONFLICT_LABELS.get(mode, mode)}」にします。")
+        return mode
+
     def _ask_conflict_mode(self, conflicts):
-        """同名の項目があるときの扱いを尋ねる。中止なら None。"""
-        shown = "\n".join(f"・{name}" for name in conflicts[:SKIP_MESSAGE_LIMIT])
-        if len(conflicts) > SKIP_MESSAGE_LIMIT:
-            shown += f"\n・ほか {len(conflicts) - SKIP_MESSAGE_LIMIT} 件"
+        """同名の項目があるときの扱いを尋ねる。(扱い, 残りもすべて同じにするか) を返す。中止なら扱いは None。"""
+        source, target = getattr(self, "_conflict_context", (None, None))
+        is_dir = target is not None and target.is_dir() and not target.is_symlink()
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle("同名の項目があります")
+        detail = ""
+        if source is not None:
+            detail = (f"\n\n既存：{describe_item_for_conflict(target)}"
+                      f"\nコピー元：{describe_item_for_conflict(source)}")
+        remaining = len(self._queue)
         box.setText(
-            f"コピー先に同じ名前の項目が {len(conflicts)} 件あります。\n\n{shown}\n\n"
-            "UltraCopy は上書きしません。どうしますか？"
+            f"コピー先に同じ名前の{'フォルダー' if is_dir else '項目'}があります。\n"
+            f"{conflicts[0]}{detail}\n\nどうしますか？"
         )
+        if is_dir:
+            box.setInformativeText("「上書き」はフォルダーを統合します。中の同じ名前のファイルは"
+                                   "コピー元のもので置き換え、ほかのファイルはそのまま残します。")
+        overwrite = box.addButton("上書きする" if not is_dir else "統合して上書き",
+                                  QMessageBox.ButtonRole.AcceptRole)
         rename = box.addButton("名前を変えてコピー（例: 写真 (2).jpg）", QMessageBox.ButtonRole.AcceptRole)
-        skip = box.addButton("その項目はスキップ", QMessageBox.ButtonRole.AcceptRole)
+        skip = box.addButton("コピーしない", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("中止", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(rename)
+        apply_all = None
+        if remaining:
+            apply_all = QCheckBox(f"このあと同じ名前の項目があったときも、すべて同じようにする（残り {remaining} 件）")
+            box.setCheckBox(apply_all)
         box.exec()
         clicked = box.clickedButton()
-        if clicked is rename:
-            return CONFLICT_RENAME
-        if clicked is skip:
-            return CONFLICT_SKIP
-        return None
+        mode = {id(overwrite): CONFLICT_OVERWRITE, id(rename): CONFLICT_RENAME,
+                id(skip): CONFLICT_SKIP}.get(id(clicked))
+        return mode, bool(apply_all is not None and apply_all.isChecked())
 
     def start_copy(self):
         sources = self.source_paths()
@@ -3410,19 +4172,10 @@ class MainWindow(QMainWindow):
                                 + "\n".join(problems))
             return
 
-        # 同名の項目（コピー先に既にあるもの、一覧の中で名前が重なるもの）
-        conflicts, seen = [], set()
-        for source in sources:
-            if file_filter and layout == LAYOUT_FLAT and source.is_dir() and not source.is_symlink():
-                continue  # まとめるときは、ファイルごとに自動で名前を変える
-            if os.path.lexists(destination / source.name) or source.name in seen:
-                conflicts.append(source.name)
-            seen.add(source.name)
+        # 同名の項目があるかは、項目ごとにコピーを始める直前に確かめて尋ねる
+        # （一覧の中で名前が重なるものは、先の項目をコピーした後で同名になるため）。
         conflict_mode = CONFLICT_STOP
-        if conflicts:
-            conflict_mode = self._ask_conflict_mode(conflicts)
-            if conflict_mode is None:
-                return
+        self._conflict_all = None
 
         move = self.move_check.isChecked()
         if move:
@@ -3454,13 +4207,22 @@ class MainWindow(QMainWindow):
             "conflict": conflict_mode, "move": move,
             "file_filter": file_filter or None, "layout": layout,
             "remove_empty_dirs": self.remove_empty_check.isChecked(),
+            "writable_from_readonly": self.writable_check.isChecked(),
+            "rescue": self.rescue_check.isChecked() and not move,
         }
         if file_filter:
             self.append_log(
                 f"絞り込み: {file_filter.describe()} / 並べ方: "
                 + ("1つのフォルダーにまとめる" if layout == LAYOUT_FLAT else "元のフォルダー構成を保つ")
             )
-        self._queue = list(sources)
+        self._retry_rows = {}
+        self.save_settings()
+        self._begin_queue(sources, file_filter)
+
+    def _begin_queue(self, items, file_filter=None):
+        """待ち行列を始める。items はコピー元、または (コピー元, コピー先フォルダー)。"""
+        sources = [item[0] if isinstance(item, tuple) else item for item in items]
+        self._queue = list(items)
         self._queue_total = len(sources)
         self._queue_index = 0
         self._cancel_queue = False
@@ -3516,16 +4278,32 @@ class MainWindow(QMainWindow):
         if self._cancel_queue or not self._queue:
             self._finish_queue()
             return
-        source = self._queue.pop(0)
+        item = self._queue.pop(0)
         self._queue_index += 1
-        settings = self._run_settings
+        settings = dict(self._run_settings)
+        if isinstance(item, tuple):
+            source, settings["destination"] = item
+        else:
+            source = item
         if self._queue_total > 1:
             self.append_log(f"── [{self._queue_index}/{self._queue_total}] {source}")
+        conflict = self._decide_conflict(source, settings)
+        if conflict is None:
+            # 「中止」: この項目と残りはコピーしない
+            self._queue.insert(0, item)
+            self._queue_index -= 1
+            self._cancel_queue = True
+            self.append_log("同名の項目の確認で中止しました。")
+            self.status_label.setText("中止しました（同名の項目の確認）")
+            self._finish_queue()
+            return
         self._last_message = ""
         self.worker = CopyWorker(
             source, settings["destination"], settings["verify"],
-            settings["conflict"], settings["move"],
+            conflict, settings["move"],
             settings["file_filter"], settings["layout"], settings["remove_empty_dirs"],
+            settings.get("writable_from_readonly", False),
+            settings.get("rescue", False),
         )
         self.worker.finished.connect(self._on_worker_finished)
         self.worker.progress.connect(self.update_progress)
@@ -3562,6 +4340,10 @@ class MainWindow(QMainWindow):
         # 全体の進捗: 終わった項目は実際に運んだ量で数える
         self._finished_bytes += worker.done_bytes if outcome != "skipped" else 0
         self._results.append((worker, outcome, self._last_message))
+        row_id = getattr(self, "_retry_rows", {}).get(str(worker.source))
+        if row_id is not None and outcome == "success":
+            # 再挑戦で読めた: 「読めなかったファイル」の一覧から外す
+            mark_unreadable_resolved([row_id])
         if outcome == "canceled":
             self._cancel_queue = True
         self._start_next()
@@ -3599,7 +4381,10 @@ class MainWindow(QMainWindow):
             target = worker.target or (worker.destination_parent / worker.source.name)
             note = ""
             if outcome == "success":
-                if worker.skipped_items or worker.move_kept or worker.move_kept_dirs:
+                if worker.unreadable_items:
+                    note = f"（読めなかったファイル {len(worker.unreadable_items):,} 件を飛ばしました）"
+                    warnings += 1
+                elif worker.skipped_items or worker.move_kept or worker.move_kept_dirs:
                     note = "（元に残した項目・コピーしなかった項目あり）"
                     warnings += 1
                 elif worker.file_filter is not None:
@@ -3637,10 +4422,13 @@ class MainWindow(QMainWindow):
         if outcome in ("success", "skipped"):
             self.progress.setValue(1000)
             skipped = len(worker.skipped_items)
+            unreadable = len(worker.unreadable_items)
             kept = len(worker.move_kept) + worker.move_kept_dirs
             if outcome == "skipped":
                 self.status_label.setText(
                     "対象の種類のファイルなし" if worker.no_match else "スキップ（同名の項目あり）")
+            elif unreadable:
+                self.status_label.setText(f"完了（読めなかったファイル {unreadable:,} 件を飛ばしました）")
             elif skipped:
                 self.status_label.setText(f"完了（コピーしなかった特殊ファイル {skipped:,} 件）")
             elif kept:
@@ -3651,6 +4439,8 @@ class MainWindow(QMainWindow):
                 return
             if outcome == "skipped":
                 QMessageBox.information(self, "該当なし" if worker.no_match else "スキップ", message)
+            elif unreadable:
+                QMessageBox.warning(self, "救出コピー完了（読めないファイルあり）", message)
             elif skipped:
                 # 見落とさないよう、通常の完了とは別のアイコン（注意）で表示する。
                 QMessageBox.warning(self, "コピー完了（一部スキップ）", message)
@@ -3701,9 +4491,11 @@ class MainWindow(QMainWindow):
         self.resume_btn.setEnabled(False)
         self.cancel_btn.setEnabled(running)
         for widget in (*self._source_buttons, self._dest_btn, self.dest_edit,
-                       self.move_check, self.source_list, self.filter_box):
+                       self.move_check, self.writable_check, self.rescue_check,
+                       self.source_list, self.filter_box):
             widget.setEnabled(not running)
         self.verify_check.setEnabled(not running and not self.move_check.isChecked())
+        self.rescue_check.setEnabled(not running and not self.move_check.isChecked())
 
     def offer_stale_staging_cleanup(self, destination: Path):
         """前回の異常終了で残った一時コピー領域があれば、削除を提案する。"""
@@ -3741,6 +4533,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         """コピー中にウィンドウを閉じた場合は、中止と清掃を待ってから終了する。"""
+        if not self._closing:
+            self.save_settings()
         if self.scanner is not None and self.scanner.isRunning():
             # まだコピーしていない（量を数えているだけ）ので、止めて待つだけでよい
             self._closing = True

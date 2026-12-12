@@ -80,11 +80,17 @@ Description: Safe GUI file copier with SHA-256 verification
  UltraCopy copies files and folders into a hidden staging area on the
  destination file system, verifies them with SHA-256 by re-reading the
  destination from disk, commits the data with fsync/syncfs and then
- publishes the result without ever overwriting existing items.
+ publishes the result. Existing items are never overwritten silently:
+ for each name clash you can overwrite (folders are merged), rename,
+ skip or cancel, optionally for all remaining items.
  .
  It can copy or move many files and folders in one go (drag and drop),
- rename or skip items whose names already exist, and adds an optional
- "Copy with UltraCopy" entry to the Files right-click menu.
+ and adds an optional "Copy with UltraCopy" entry to the Files
+ right-click menu.
+ .
+ A rescue mode skips unreadable files on damaged CDs/DVDs, records them
+ and lets you retry only those files later. A backup check compares a
+ source folder with its backup and copies missing files.
  .
  Files can be filtered by type (photos, videos, music, documents or any
  extension), so that only matching files are collected from many folders,

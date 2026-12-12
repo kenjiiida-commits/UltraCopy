@@ -8,10 +8,13 @@ ultracopy \- safe GUI file copier with SHA-256 verification
 starts the UltraCopy graphical file copier.
 Files and folders are copied into a hidden staging folder on the destination
 file system, verified with SHA-256 by re-reading the destination from disk,
-committed with fsync/syncfs, and then published without overwriting any
-existing item.
+committed with fsync/syncfs, and then published. An existing item with the
+same name is only replaced when the user chooses to overwrite it (folders are
+merged).
 .PP
 Copy history is stored in
-.IR ~/.local/share/ultracopy/history.sqlite3 .
+.IR ~/.local/share/ultracopy/history.sqlite3 ,
+settings in
+.IR ~/.local/share/ultracopy/settings.json .
 .SH SEE ALSO
 https://github.com/kenjiiida-commits/UltraCopy
